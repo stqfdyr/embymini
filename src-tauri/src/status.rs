@@ -356,6 +356,15 @@ mod tests {
             relayed(&headers(&[("x-request-id", &"x".repeat(64))])).map(|r| r.id.len()),
             Some(64)
         );
+        // A backslash escapes only inside quotes.
+        assert_eq!(
+            relay_note(&headers(&[
+                ("x-request-id", "a1"),
+                ("server-timing", r"a\, relay;dur=7000")
+            ]))
+            .as_deref(),
+            Some("中继请求 a1，中继耗时 7.0 秒")
+        );
         // An escaped quote does not end the quoted description.
         assert_eq!(
             relay_note(&headers(&[

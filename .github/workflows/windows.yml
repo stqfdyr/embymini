@@ -42,8 +42,8 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
       # Pinned: a new Rust release invalidates the whole build cache (v0.3.0 took 19 min) and new lints can break -D warnings.
-      # Bump by hand together with the local toolchain.
-      - uses: dtolnay/rust-toolchain@1.100.0
+      # Pinned to a minor release (patch releases come in automatically); bump by hand together with the local toolchain.
+      - uses: dtolnay/rust-toolchain@1.100
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2

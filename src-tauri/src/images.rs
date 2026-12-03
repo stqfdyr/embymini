@@ -148,6 +148,8 @@ pub struct Images {
     total: AtomicU64,
     /// One over-cap trim at a time: parallel ones would list the same files and delete past the 90% mark.
     trimming: AtomicBool,
+    /// In a run of upstream 5xx (reset by an image that arrives): only the first is logged, not one per poster.
+    failing: AtomicBool,
 }
 
 impl Images {
@@ -162,6 +164,7 @@ impl Images {
             missing: Mutex::new((0, HashMap::new())),
             total: AtomicU64::new(0),
             trimming: AtomicBool::new(false),
+            failing: AtomicBool::new(false),
         })
     }
 
@@ -239,8 +242,16 @@ impl Images {
             })?;
             let status = resp.status();
             if !status.is_success() {
+                // 404 and 429 are routine; a 5xx is worth finding on the relay's side.
+                if status.is_server_error() && !self.failing.swap(true, Ordering::Relaxed) {
+                    let via = crate::status::relay_note(resp.headers())
+                        .map(|n| format!("（{n}）"))
+                        .unwrap_or_default();
+                    log::warn!("取图失败：HTTP {}{via}", status.as_u16());
+                }
                 return Err(status.as_u16());
             }
+            self.failing.store(false, Ordering::Relaxed);
             return resp.bytes().await.map(|b| b.to_vec()).map_err(|_| 502u16);
         }
     }

@@ -33,7 +33,7 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
       # Same pin as windows.yml; bump both with the local toolchain.
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@1.100
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2

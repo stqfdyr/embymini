@@ -127,9 +127,9 @@ async fn send_as(
     }
 }
 
-/// Readable text for users. `detail` is the reply body: shown, on one line, only when it is short plain text (not HTML
+/// Readable text for users. `body` is the reply body: shown, on one line, only when it is short plain text (not HTML
 /// or JSON).
-pub fn describe(code: u16, detail: &str) -> String {
+pub fn describe(code: u16, body: &str) -> String {
     let what = match classify(code) {
         Class::Ok => "成功",
         Class::Auth => "未登录或登录已失效",
@@ -140,18 +140,24 @@ pub fn describe(code: u16, detail: &str) -> String {
         Class::Failed => "服务器内部出错",
         Class::Rejected => "请求被服务器拒绝",
     };
-    // One line in the UI: runs of whitespace and control characters become one space.
-    let d = detail
-        .split(|c: char| c.is_whitespace() || c.is_control())
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let d = detail(body);
     let plain = !d.is_empty() && d.chars().count() <= DETAIL_MAX && !d.starts_with(['<', '{', '[']);
     if plain {
         format!("{what}（{code}）：{d}")
     } else {
         format!("{what}（{code}）")
     }
+}
+
+/// A reply body as [`describe`] reads it: one line (runs of whitespace, control characters and BOMs become one
+/// space), cut to one char over [`DETAIL_MAX`] so that a longer body still reads as too long.
+pub fn detail(body: &str) -> String {
+    body.split(|c: char| c.is_whitespace() || c.is_control() || c == '\u{FEFF}')
+        .filter(|w| !w.is_empty())
+        .enumerate()
+        .flat_map(|(i, w)| (i > 0).then_some(' ').into_iter().chain(w.chars()))
+        .take(DETAIL_MAX + 1)
+        .collect()
 }
 
 /// Longest request id [`relayed`] repeats.
@@ -412,6 +418,18 @@ mod tests {
             "请求被服务器拒绝（400）：Value cannot be null."
         );
         assert_eq!(describe(404, "{\"a\":1}"), "服务器上找不到（404）");
+        // A long body cut to what describe may show still reads as too long, however much whitespace it had.
+        let trace = format!(
+            "Error processing request.\r\n{}",
+            "   at A.B()\r\n".repeat(30)
+        );
+        assert_eq!(detail(&trace).chars().count(), DETAIL_MAX + 1);
+        assert_eq!(describe(400, &detail(&trace)), "请求被服务器拒绝（400）");
+        assert_eq!(
+            describe(400, "\u{FEFF}{\"a\":1}"),
+            "请求被服务器拒绝（400）",
+            "BOM"
+        );
         assert_eq!(
             describe(400, "Line one.\r\n\tLine two.\u{0}"),
             "请求被服务器拒绝（400）：Line one. Line two.",

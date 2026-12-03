@@ -147,12 +147,8 @@ async fn json_or_error(resp: reqwest::Response) -> Result<Value, Error> {
     }
     let bytes = resp.bytes().await.map_err(|e| net(&e))?;
     if !status.is_success() {
-        // Trimmed first (as `describe` does); one char over the limit tells it the body is too long
-        let text = String::from_utf8_lossy(&bytes)
-            .trim()
-            .chars()
-            .take(status::DETAIL_MAX + 1)
-            .collect();
+        // Only what `describe` may show, as it reads it: kept short, still telling a long body from a short one
+        let text = status::detail(&String::from_utf8_lossy(&bytes));
         Err(Error::Status(status.as_u16(), text))
     } else if bytes.is_empty() {
         Ok(Value::Null)

@@ -7,7 +7,7 @@
 
 use crate::status::Relayed;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -24,9 +24,11 @@ const WHY_MAX: usize = 80;
 const ITEM_MAX: usize = 64;
 
 pub struct Reporter {
-    tx: mpsc::Sender<(String, Value)>,
-    /// The setting; the sender checks it again, so turning it off also drops what is queued.
-    on: Arc<AtomicBool>,
+    /// Each report with the number of times reporting had been turned off when it was queued.
+    tx: mpsc::Sender<(String, Value, u64)>,
+    on: AtomicBool,
+    /// Times reporting was turned off: the sender drops what was queued before the latest, even if it is on again.
+    offs: Arc<AtomicU64>,
     /// Queued or being sent (for [`Reporter::flush`]).
     pending: Arc<AtomicUsize>,
     /// Start of the current budget window and the reports sent in it.
@@ -51,13 +53,13 @@ pub struct Stall<'a> {
 impl Reporter {
     /// Starts the sender; `on` is the setting.
     pub fn new(http: reqwest::Client, on: bool) -> Arc<Self> {
-        let (tx, mut rx) = mpsc::channel::<(String, Value)>(QUEUE);
+        let (tx, mut rx) = mpsc::channel::<(String, Value, u64)>(QUEUE);
         let pending = Arc::new(AtomicUsize::new(0));
-        let on = Arc::new(AtomicBool::new(on));
-        let (left, still_on) = (pending.clone(), on.clone());
+        let offs = Arc::new(AtomicU64::new(0));
+        let (left, offs_now) = (pending.clone(), offs.clone());
         tauri::async_runtime::spawn(async move {
-            while let Some((url, body)) = rx.recv().await {
-                if still_on.load(Ordering::Relaxed) {
+            while let Some((url, body, offs)) = rx.recv().await {
+                if offs == offs_now.load(Ordering::SeqCst) {
                     match http.post(&url).timeout(TIMEOUT).json(&body).send().await {
                         Ok(resp) if resp.status().is_success() => {}
                         Ok(resp) => {
@@ -71,13 +73,17 @@ impl Reporter {
         });
         Arc::new(Self {
             tx,
-            on,
+            on: AtomicBool::new(on),
+            offs,
             pending,
             spent: Mutex::new((Instant::now(), 0)),
         })
     }
 
     pub fn set_on(&self, on: bool) {
+        if !on {
+            self.offs.fetch_add(1, Ordering::SeqCst);
+        }
         self.on.store(on, Ordering::Relaxed);
     }
 
@@ -126,7 +132,11 @@ impl Reporter {
         }
         // Full queue: the relay is slow or gone, and this report is not worth waiting for.
         self.pending.fetch_add(1, Ordering::SeqCst);
-        if self.tx.try_send((url, body)).is_err() {
+        if self
+            .tx
+            .try_send((url, body, self.offs.load(Ordering::SeqCst)))
+            .is_err()
+        {
             self.pending.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -168,12 +178,12 @@ fn stall_body(relay: &Relayed, s: &Stall<'_>) -> Value {
 }
 
 fn fail_body(relay: &Relayed, why: &str) -> Value {
-    let why: String = why
+    let kept: String = why
         .chars()
         .filter(|c| c.is_ascii_graphic() || *c == ' ')
-        .take(WHY_MAX)
         .collect();
-    let why = why.trim();
+    let why: String = kept.trim().chars().take(WHY_MAX).collect();
+    let why = why.trim_end();
     json!({ "v": 1, "kind": "fail", "rid": relay.id, "why": if why.is_empty() { "unknown" } else { why } })
 }
 
@@ -224,6 +234,11 @@ mod tests {
             "spaces alone"
         );
         assert_eq!(fail_body(&r, " HTTP 502 ")["why"], "HTTP 502");
+        assert_eq!(
+            fail_body(&r, &format!("{}HTTP 502", "连 ".repeat(100)))["why"],
+            "HTTP 502",
+            "leading spaces do not use up the limit"
+        );
         assert_eq!(
             fail_body(&r, &"x".repeat(200))["why"]
                 .as_str()
@@ -401,6 +416,7 @@ mod tests {
         }
         first(&mut rx).await;
         rep.set_on(false);
+        rep.set_on(true); // back on before the queue drains: what was queued earlier still stays
         rep.flush(Duration::from_secs(5)).await;
         assert_eq!(rep.pending.load(Ordering::SeqCst), 0);
         assert!(

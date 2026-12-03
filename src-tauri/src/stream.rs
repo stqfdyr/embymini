@@ -216,9 +216,9 @@ struct File {
     changed: watch::Sender<u64>,
     /// Upstream bytes for this file alone (the player's stall log; the top-bar speed uses the total).
     up: AtomicU64,
-    /// The relay request behind the latest upstream reply for this file ([`crate::status::relay_note`]), for the
-    /// failure and stall logs.
-    relay: Mutex<Option<String>>,
+    /// The relay request of this file's latest finished open or failure, for the stall log: a time anchor in the
+    /// relay's log, not necessarily the request behind the stall.
+    relay: Mutex<Relay>,
 }
 
 impl File {
@@ -475,14 +475,18 @@ fn wanted(pos: u64) -> (usize, usize) {
     )
 }
 
-/// A request that produced data: the response, its first body chunk and the file's total size.
+/// The relay request behind an upstream reply ([`crate::status::relay_note`]); `None` without a reply or a relay.
+type Relay = Option<String>;
+
+/// A request that produced data: the response, its first body chunk, the file's total size and the relay request.
 struct Opened {
     resp: reqwest::Response,
     first: Bytes,
     total: u64,
+    relay: Relay,
 }
 
-type Attempt<'a> = Pin<Box<dyn Future<Output = Result<Opened, Fail>> + Send + 'a>>;
+type Attempt<'a> = Pin<Box<dyn Future<Output = Result<Opened, (Fail, Relay)>> + Send + 'a>>;
 
 async fn maybe<F: Future + Unpin>(f: &mut Option<F>) -> F::Output {
     match f {
@@ -600,7 +604,7 @@ impl Stream {
             .map_or(0, |f| f.up.load(Ordering::Relaxed))
     }
 
-    /// The relay request behind the latest upstream reply for one registered file (see `File::relay`).
+    /// The relay request of one registered file's latest finished open or failure (see `File::relay`).
     pub fn file_relay(&self, name: &str) -> Option<String> {
         let f = lock(&self.files).get(name)?.clone();
         lock(&f.relay).clone()
@@ -1143,7 +1147,10 @@ impl Stream {
             let r = async {
                 let o = self.open(&f, b as u64 * BLOCK, None).await?;
                 let n = f.learn(&self, o.total);
-                self.pump(&f, o, b, n, Some(id)).await
+                let relay = o.relay.clone();
+                self.pump(&f, o, b, n, Some(id))
+                    .await
+                    .map_err(|e| (e, relay))
             }
             .await;
             match r {
@@ -1161,16 +1168,16 @@ impl Stream {
                     }
                 }
                 Ok(Stop::Hit) => {}
-                Err(e) if e.transient() => {
+                Err((e, relay)) if e.transient() => {
                     // Network error / 5xx: retry after the readers' hold-off (no growing backoff: a reader near this task
                     // waits for it, so it must not sleep longer than the reader was told); whole-file mode never stalls
-                    tokio::time::sleep(f.failed(e)).await;
+                    tokio::time::sleep(f.failed(e, relay)).await;
                     if !mine() {
                         return;
                     }
                 }
-                Err(e) => {
-                    f.failed(e);
+                Err((e, relay)) => {
+                    f.failed(e, relay);
                     return;
                 }
             }
@@ -1194,11 +1201,14 @@ impl Stream {
         let r = async {
             let o = self.open(&f, lo as u64 * BLOCK, Some(end)).await?;
             let n = f.learn(&self, o.total);
-            self.pump(&f, o, lo, (hi + 1).min(n), None).await
+            let relay = o.relay.clone();
+            self.pump(&f, o, lo, (hi + 1).min(n), None)
+                .await
+                .map_err(|e| (e, relay))
         }
         .await;
-        if let Err(e) = r {
-            f.failed(e);
+        if let Err((e, relay)) = r {
+            f.failed(e, relay);
         }
     }
 
@@ -1222,28 +1232,30 @@ impl Stream {
     }
 
     /// Requests [start, end] (None = to the end) with hedging: no data in 3 s starts another; the first with data wins.
-    async fn open(&self, f: &File, start: u64, end: Option<u64>) -> Result<Opened, Fail> {
+    /// A failure carries the relay request it came from; a timeout, the latest reply head among the attempts.
+    async fn open(&self, f: &File, start: u64, end: Option<u64>) -> Result<Opened, (Fail, Relay)> {
         let deadline = tokio::time::Instant::now() + OPEN_LIMIT;
-        let mut a: Attempt = Box::pin(self.attempt(f, start, end));
+        let seen = Mutex::new(None);
+        let mut a: Attempt = Box::pin(self.attempt(&f.src, &seen, start, end));
         let mut b: Option<Attempt> = None;
         let mut step = 0;
         let mut next = tokio::time::Instant::now() + Duration::from_secs(HEDGE[0]);
         let r = loop {
             tokio::select! {
                 r = &mut a => match r {
-                    Err(e) if e.transient() && b.is_some() => a = b.take().unwrap(),
+                    Err((e, _)) if e.transient() && b.is_some() => a = b.take().unwrap(),
                     r => break r,
                 },
                 r = maybe(&mut b) => match r {
-                    Err(e) if e.transient() => b = None,
+                    Err((e, _)) if e.transient() => b = None,
                     r => break r,
                 },
-                _ = tokio::time::sleep_until(deadline) => break Err(Fail::Timeout),
+                _ = tokio::time::sleep_until(deadline) => break Err((Fail::Timeout, lock(&seen).clone())),
                 _ = tokio::time::sleep_until(next) => {
                     if let Some(x) = b.take() {
                         a = x; // drop the older one
                     }
-                    b = Some(Box::pin(self.attempt(f, start, end)));
+                    b = Some(Box::pin(self.attempt(&f.src, &seen, start, end)));
                     step += 1;
                     next += Duration::from_secs(HEDGE[step.min(HEDGE.len() - 1)]);
                 }
@@ -1253,18 +1265,32 @@ impl Stream {
             self.up_bytes
                 .fetch_add(o.first.len() as u64, Ordering::Relaxed);
             f.up.fetch_add(o.first.len() as u64, Ordering::Relaxed);
+            if o.relay.is_some() {
+                *lock(&f.relay) = o.relay.clone();
+            }
         }
         r
     }
 
-    /// One request: send, follow redirects, check it is the asked range, wait for the first body chunk.
-    async fn attempt(&self, f: &File, start: u64, end: Option<u64>) -> Result<Opened, Fail> {
+    /// One request: send, follow redirects, check it is the asked range, wait for the first body chunk. A reply head
+    /// naming a relay request is also left in `seen`, for a timeout of the whole open.
+    async fn attempt(
+        &self,
+        src: &Mutex<Src>,
+        seen: &Mutex<Relay>,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<Opened, (Fail, Relay)> {
         let range = match end {
             Some(e) => format!("bytes={start}-{e}"),
             None => format!("bytes={start}-"),
         };
-        let mut resp = self.send(&f.src, Some(&range)).await?;
-        *lock(&f.relay) = crate::status::relay_note(resp.headers());
+        let mut resp = self.send(src, Some(&range)).await.map_err(|e| (e, None))?;
+        let relay = crate::status::relay_note(resp.headers());
+        if relay.is_some() {
+            *lock(seen) = relay.clone();
+        }
+        let fail = |e| (e, relay.clone());
         let st = resp.status().as_u16();
         let cr = resp
             .headers()
@@ -1273,24 +1299,34 @@ impl Stream {
             .and_then(content_range);
         let total = match (st, cr) {
             (206, Some((a, total))) if a == start => total,
-            (200, _) if start == 0 => resp.content_length().ok_or(Fail::Status(502))?,
+            (200, _) if start == 0 => resp
+                .content_length()
+                .ok_or_else(|| fail(Fail::Status(502)))?,
             (200 | 206, _) => {
                 // shortcut: upstreams without Range support are not cached (Emby has it); to support one, read from 0 and skip
                 log::warn!("上游没按 Range 回数据（{st}）");
-                return Err(Fail::Status(502));
+                return Err(fail(Fail::Status(502)));
             }
             // A broken playback costs more than a retry: every 5xx (500, Cloudflare 52x) is transient, unlike crate::status
             _ if st >= 500 || crate::status::classify(st) == crate::status::Class::Busy => {
-                return Err(Fail::Busy(st, crate::status::retry_after(resp.headers())));
+                return Err(fail(Fail::Busy(
+                    st,
+                    crate::status::retry_after(resp.headers()),
+                )));
             }
-            _ => return Err(Fail::Status(st)),
+            _ => return Err(fail(Fail::Status(st))),
         };
         let first = resp
             .chunk()
             .await
-            .map_err(|e| Fail::Net(e.without_url().to_string()))?
+            .map_err(|e| fail(Fail::Net(e.without_url().to_string())))?
             .unwrap_or_default();
-        Ok(Opened { resp, first, total })
+        Ok(Opened {
+            resp,
+            first,
+            total,
+            relay,
+        })
     }
 
     /// Sends a request following redirects itself (at most 5): the token only goes to the API root's origin.
@@ -1496,8 +1532,9 @@ impl File {
         n
     }
 
-    /// Records a failure; returns how long readers hold off (the main task waits exactly as long).
-    fn failed(&self, e: Fail) -> Duration {
+    /// Records a failure and the relay request it came from; returns how long readers hold off (the main task waits
+    /// exactly as long).
+    fn failed(&self, e: Fail, relay: Relay) -> Duration {
         let why = match &e {
             Fail::Status(s) | Fail::Busy(s, _) => format!("HTTP {s}"),
             Fail::Net(m) | Fail::Connect(m) => m.clone(),
@@ -1511,11 +1548,14 @@ impl File {
         let mut st = self.st();
         // Log only the first of a run of failures (reset on success): a long outage retries every second.
         if st.fail.is_none() {
-            let via = lock(&self.relay)
+            let via = relay
                 .as_deref()
                 .map(|n| format!("（{n}）"))
                 .unwrap_or_default();
             log::warn!("缓存代理向上游取数据失败：{why}{via}");
+        }
+        if relay.is_some() {
+            *lock(&self.relay) = relay;
         }
         let now = Instant::now();
         st.retry_at = Some(now + back);
@@ -1788,7 +1828,7 @@ mod tests {
                 }
                 // Always 502 (an upstream that never recovers)
                 if path.starts_with("/always502") {
-                    let _ = s.write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+                    let _ = s.write_all(b"HTTP/1.1 502 Bad Gateway\r\nx-request-id: 5020000000000000\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
                     return;
                 }
                 if path.starts_with("/sub") {
@@ -2627,6 +2667,19 @@ mod tests {
             Some("中继请求 6b10c8dd0000000d，中继耗时 1.5 秒")
         );
         assert_eq!(s.file_relay("unknown"), None);
+        // A failure names its own request, not the file's earlier one.
+        let bad = s.video("srv_42_a", &format!("{}/always502", u.base), &auth(&u));
+        let _ = tokio::time::timeout(Duration::from_secs(2), get(&bad, Some("bytes=0-99"), false))
+            .await;
+        assert!(
+            until(
+                || s.file_relay("srv_42_a").as_deref() == Some("中继请求 5020000000000000"),
+                5
+            )
+            .await,
+            "{:?}",
+            s.file_relay("srv_42_a")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3018,7 +3071,7 @@ mod tests {
         let rx = f.changed.subscribe();
         let before = Instant::now();
         let wait = |e: Fail| {
-            f.failed(e);
+            f.failed(e, None);
             f.st().retry_at.unwrap() - Instant::now()
         };
         // Lower bounds are loose so a stalled CI runner passes; a wrong arm is still off by about 2x.

@@ -1099,8 +1099,9 @@ impl State {
             ("start-file", Some(i)) => {
                 // mpv may play the same entry again (playlist loop): a new playback, or every report is skipped
                 (self.queue[i].started, self.queue[i].stopped) = (false, false);
-                self.cur = Some(i);
+                // Before moving on: the note reads the episode being left (its upstream bytes, its relay request).
                 self.end_stall("换集");
+                self.cur = Some(i);
                 (self.restarted, self.seeking) = (false, false);
                 self.applied = None;
                 let labels: Vec<String> =
@@ -1252,7 +1253,7 @@ impl State {
         if let Some(why) = gave_up {
             let _ = write!(note, "，没等到恢复就{why}");
         }
-        // The latest reply, not necessarily one from the stall: enough to find that moment in the relay's log.
+        // Not necessarily the request behind the stall: a time anchor in the relay's log.
         if let Some(relay) = self.cur_relay() {
             let _ = write!(note, "，最近一次{relay}");
         }
@@ -1266,7 +1267,7 @@ impl State {
         Some(s.file_up_bytes(&r.name))
     }
 
-    /// The relay request behind the current file's latest upstream reply (None without the proxy or a relay).
+    /// The relay request of the current file's latest open or failure (None without the proxy or a relay).
     fn cur_relay(&self) -> Option<String> {
         let s = self.stream.as_ref()?;
         let r = self.queue.get(self.cur?)?.ready.as_ref()?;

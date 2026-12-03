@@ -56,6 +56,7 @@
   let preload = $state(session.cfg?.preloadPercent ?? 80)
   let updateProxy = $state(session.cfg?.updateProxy ?? '')
   let cacheWhole = $state(session.cfg?.cacheWhole ?? false)
+  let relayReport = $state(session.cfg?.relayReport ?? true)
   let cacheOpen = $state(false)
   let dmApi = $state(session.cfg?.danmakuApi ?? '')
   let dmWords = $state((session.cfg?.danmakuWords ?? []).join('\n'))
@@ -140,7 +141,7 @@
   }
   const gpu = gpuName()
   async function savePlayer() {
-    if (!(await run(() => invoke('settings_set', { mpvPath: mpvPath || null, preloadPercent: preload, updateProxy: updateProxy || null, cacheWhole }), '已保存'))) return
+    if (!(await run(() => invoke('settings_set', { mpvPath: mpvPath || null, preloadPercent: preload, updateProxy: updateProxy || null, cacheWhole, relayReport }), '已保存'))) return
     // Show the backend's normalized values (quotes and whitespace stripped)
     mpvPath = session.cfg?.mpvPath ?? ''
     updateProxy = session.cfg?.updateProxy ?? ''
@@ -256,6 +257,13 @@
             <input class="range" type="range" min="50" max="99" bind:value={preload} onchange={savePlayer} style="--p: {((preload - 50) / 49) * 100}%" />
             <span class="val">{preload}%</span>
           </div>
+        </label>
+        <label class="row">
+          <div class="text">
+            <div class="title">向中继报告播放情况</div>
+            <div class="desc">服务器前面是 piano 中继时，把起播耗时、卡顿（时长、位置、原因、当时的速度）和取数据失败的原因告诉它，方便服务器那边排查。只带这些数字、媒体编号和中继的请求编号，不含账号、token 和文件名；别的服务器不发</div>
+          </div>
+          <input class="ctl switch" type="checkbox" role="switch" bind:checked={relayReport} onchange={savePlayer} />
         </label>
         <div class="row">
           <div class="text">

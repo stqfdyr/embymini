@@ -36,12 +36,14 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{mpsc, watch};
 
+use crate::report::{self, Reporter};
+use crate::status::Relayed;
 use crate::{lock, sub_total};
 
 /// Block size. Block files rather than one big sparse file: NTFS zero-fills synchronously when a non-sparse file is written far ahead.
@@ -115,6 +117,16 @@ enum Fail {
 }
 
 impl Fail {
+    /// A short ASCII reason for a playback report (the log's text may carry local wording).
+    fn why(&self) -> String {
+        match self {
+            Self::Status(s) | Self::Busy(s, _) => format!("HTTP {s}"),
+            Self::Net(_) => "network error".into(),
+            Self::Connect(_) => "connect error".into(),
+            Self::Timeout => format!("no data in {} s", OPEN_LIMIT.as_secs()),
+        }
+    }
+
     fn code(&self) -> u16 {
         match self {
             Self::Status(s) | Self::Busy(s, _) => *s,
@@ -173,6 +185,8 @@ struct St {
     last_read: u64,
     /// Last failure and when it happened; no retry before `retry_at`.
     fail: Option<(Fail, Instant)>,
+    /// A playback report went out for the current run of failures ([`File::failed`]).
+    fail_reported: bool,
     retry_at: Option<Instant>,
     seq: u64,
 }
@@ -368,6 +382,8 @@ pub struct Inner {
     doomed: Mutex<HashSet<String>>,
     /// A delayed sweep retry is queued: one is enough, however many retains happen meanwhile.
     sweep_retry: AtomicBool,
+    /// Playback reports to the relay ([`Stream::report_to`]); unset in tests.
+    reporter: OnceLock<Arc<Reporter>>,
 }
 
 /// Handle to the proxy (cheap to clone).
@@ -475,8 +491,8 @@ fn wanted(pos: u64) -> (usize, usize) {
     )
 }
 
-/// The relay request behind an upstream reply ([`crate::status::relay_note`]); `None` without a reply or a relay.
-type Relay = Option<String>;
+/// The relay request behind an upstream reply ([`crate::status::relayed`]); `None` without a reply or a relay.
+type Relay = Option<crate::status::Relayed>;
 
 /// A request that produced data: the response, its first body chunk, the file's total size and the relay request.
 struct Opened {
@@ -539,6 +555,7 @@ impl Stream {
             keys: Mutex::new(HashMap::new()),
             doomed: Mutex::new(HashSet::new()),
             sweep_retry: AtomicBool::new(false),
+            reporter: OnceLock::new(),
         }));
         let _ = std::fs::create_dir_all(&me.video);
         let _ = std::fs::create_dir_all(&me.subs);
@@ -604,8 +621,49 @@ impl Stream {
             .map_or(0, |f| f.up.load(Ordering::Relaxed))
     }
 
+    /// Sends playback reports through `r` from now on; set once, at startup.
+    pub fn report_to(&self, r: Arc<Reporter>) {
+        let _ = self.reporter.set(r);
+    }
+
+    /// The reports setting changed.
+    pub fn set_reporting(&self, on: bool) {
+        if let Some(r) = self.reporter.get() {
+            r.set_on(on);
+        }
+    }
+
+    /// One registered file reached its first frame `ms` after mpv began loading it.
+    pub fn report_start(&self, name: &str, item: &str, ms: u64, pos: u64) {
+        if let Some((rep, relay)) = self.reporting(name) {
+            rep.start(&relay, item, ms, pos);
+        }
+    }
+
+    pub fn report_stall(&self, name: &str, s: &report::Stall<'_>) {
+        if let Some((rep, relay)) = self.reporting(name) {
+            rep.stall(&relay, s);
+        }
+    }
+
+    /// Waits up to `within` for queued reports to go out (the process is about to exit).
+    pub async fn flush_reports(&self, within: Duration) {
+        if let Some(r) = self.reporter.get() {
+            r.flush(within).await;
+        }
+    }
+
+    /// What a report about one registered file needs: the reporter and the relay of the file's latest open (a time
+    /// anchor in the relay's log, as for the stall log).
+    fn reporting(&self, name: &str) -> Option<(Arc<Reporter>, Relayed)> {
+        let rep = self.reporter.get()?.clone();
+        let f = lock(&self.files).get(name)?.clone();
+        let relay = lock(&f.relay).clone()?;
+        Some((rep, relay))
+    }
+
     /// The relay request of one registered file's latest finished open or failure (see `File::relay`).
-    pub fn file_relay(&self, name: &str) -> Option<String> {
+    pub fn file_relay(&self, name: &str) -> Option<crate::status::Relayed> {
         let f = lock(&self.files).get(name)?.clone();
         lock(&f.relay).clone()
     }
@@ -1171,13 +1229,13 @@ impl Stream {
                 Err((e, relay)) if e.transient() => {
                     // Network error / 5xx: retry after the readers' hold-off (no growing backoff: a reader near this task
                     // waits for it, so it must not sleep longer than the reader was told); whole-file mode never stalls
-                    tokio::time::sleep(f.failed(e, relay)).await;
+                    tokio::time::sleep(f.failed(self.reporter.get().map(|r| &**r), e, relay)).await;
                     if !mine() {
                         return;
                     }
                 }
                 Err((e, relay)) => {
-                    f.failed(e, relay);
+                    f.failed(self.reporter.get().map(|r| &**r), e, relay);
                     return;
                 }
             }
@@ -1208,7 +1266,7 @@ impl Stream {
         }
         .await;
         if let Err((e, relay)) = r {
-            f.failed(e, relay);
+            f.failed(self.reporter.get().map(|r| &**r), e, relay);
         }
     }
 
@@ -1286,7 +1344,7 @@ impl Stream {
             None => format!("bytes={start}-"),
         };
         let mut resp = self.send(src, Some(&range)).await.map_err(|e| (e, None))?;
-        let relay = crate::status::relay_note(resp.headers());
+        let relay = crate::status::relayed(resp.headers()).map(|r| r.at(resp.url()));
         if relay.is_some() {
             *lock(seen) = relay.clone();
         }
@@ -1505,6 +1563,7 @@ impl File {
     fn learn(&self, s: &Inner, total: u64) -> usize {
         let mut st = self.st();
         st.fail = None;
+        st.fail_reported = false;
         st.retry_at = None;
         if st.size == Some(total) {
             return st.done.len();
@@ -1534,7 +1593,7 @@ impl File {
 
     /// Records a failure and the relay request it came from; returns how long readers hold off (the main task waits
     /// exactly as long).
-    fn failed(&self, e: Fail, relay: Relay) -> Duration {
+    fn failed(&self, rep: Option<&Reporter>, e: Fail, relay: Relay) -> Duration {
         let why = match &e {
             Fail::Status(s) | Fail::Busy(s, _) => format!("HTTP {s}"),
             Fail::Net(m) | Fail::Connect(m) => m.clone(),
@@ -1549,11 +1608,18 @@ impl File {
         // Log only the first of a run of failures (reset on success): a long outage retries every second.
         if st.fail.is_none() {
             let via = relay
-                .as_deref()
+                .as_ref()
                 .map(|n| format!("（{n}）"))
                 .unwrap_or_default();
             log::warn!("缓存代理向上游取数据失败：{why}{via}");
         }
+        // The first failure of the run that a relay can take: an early one without a reply (connection reset) must
+        // not hide the relay's errors that follow.
+        let report = relay
+            .clone()
+            .filter(|r| !st.fail_reported && r.takes_reports())
+            .map(|r| (r, e.why()));
+        st.fail_reported |= report.is_some();
         if relay.is_some() {
             *lock(&self.relay) = relay;
         }
@@ -1561,6 +1627,10 @@ impl File {
         st.retry_at = Some(now + back);
         st.fail = Some((e, now));
         drop(st);
+        // Outside `st`: the reporter takes its own lock.
+        if let (Some(rep), Some((r, why))) = (rep, report) {
+            rep.fail(&r, &why);
+        }
         self.bump();
         back
     }
@@ -2663,17 +2733,33 @@ mod tests {
         let (st, _) = get(&url, Some("bytes=0-99"), false).await;
         assert_eq!(st, 206);
         assert_eq!(
-            s.file_relay("srv_41_a").as_deref(),
+            s.file_relay("srv_41_a").map(|r| r.to_string()).as_deref(),
             Some("中继请求 6b10c8dd0000000d，中继耗时 1.5 秒")
         );
         assert_eq!(s.file_relay("unknown"), None);
+        // Reports about the file go to the relay that answered, naming the same request.
+        assert!(s.reporting("srv_41_a").is_none(), "no reporter yet");
+        s.report_to(Reporter::new(reqwest::Client::new(), false));
+        let (_, relay) = s.reporting("srv_41_a").unwrap();
+        assert_eq!(relay.id, "6b10c8dd0000000d");
+        let origin = reqwest::Url::parse(&u.base)
+            .unwrap()
+            .origin()
+            .ascii_serialization();
+        assert_eq!(
+            relay.origin.as_deref(),
+            Some(origin.as_str()),
+            "where the reply came from"
+        );
+        assert!(relay.takes_reports());
         // A failure names its own request, not the file's earlier one.
         let bad = s.video("srv_42_a", &format!("{}/always502", u.base), &auth(&u));
         let _ = tokio::time::timeout(Duration::from_secs(2), get(&bad, Some("bytes=0-99"), false))
             .await;
         assert!(
             until(
-                || s.file_relay("srv_42_a").as_deref() == Some("中继请求 5020000000000000"),
+                || s.file_relay("srv_42_a").map(|r| r.to_string()).as_deref()
+                    == Some("中继请求 5020000000000000"),
                 5
             )
             .await,
@@ -3071,7 +3157,7 @@ mod tests {
         let rx = f.changed.subscribe();
         let before = Instant::now();
         let wait = |e: Fail| {
-            f.failed(e, None);
+            f.failed(None, e, None);
             f.st().retry_at.unwrap() - Instant::now()
         };
         // Lower bounds are loose so a stalled CI runner passes; a wrong arm is still off by about 2x.

@@ -11,7 +11,7 @@ import type { Item, Page } from './types'
 type ServerView = { id: string; name: string; url: string; port: number; user: string; userId: string; base: string; loggedIn: boolean }
 type ConfigView = {
   active: string | null; servers: ServerView[]; mpvPath: string | null; preloadPercent: number; userMpvConf: string
-  updateProxy: string | null; cacheWhole: boolean; danmakuApi: string; danmakuWords: string[]; version: string
+  updateProxy: string | null; cacheWhole: boolean; relayReport: boolean; danmakuApi: string; danmakuWords: string[]; version: string
 }
 type ApiError = { kind: 'unauthorized' | 'status' | 'network' | 'other'; message: string }
 

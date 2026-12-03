@@ -15,7 +15,8 @@
 //! Non-idempotent requests (POST) retry only when unreachable or on 429: otherwise the server may already have
 //! acted on them. Read-only POSTs use [`send_readonly`].
 //! The video cache proxy has its own retries (`stream.rs`: any 5xx is transient, chunks retry indefinitely).
-//! [`relay_note`] names the relay request behind a reply in logs, when a relay in front of the server says so.
+//! [`relayed`] names the relay request behind a reply, when a relay in front of the server says so: for logs, and
+//! for the playback reports of `crate::report`.
 
 use std::time::Duration;
 
@@ -147,16 +148,54 @@ pub fn describe(code: u16, detail: &str) -> String {
     }
 }
 
-/// Longest request id [`relay_note`] repeats.
+/// Longest request id [`relayed`] repeats.
 const RELAY_ID_MAX: usize = 64;
-/// Longest relay time [`relay_note`] believes (a day, in ms); anything beyond is not a measurement.
+/// Longest relay time [`relayed`] believes (a day, in ms); anything beyond is not a measurement.
 const RELAY_MS_MAX: f64 = 86_400_000.0;
 
-/// What a relay in front of the server said about this reply, for logs: its request id (`X-Request-Id`, which
-/// finds the relay's own log line) and its share of the wait (the `relay` entry of `Server-Timing`: from the
-/// relay reading the request to having the reply head). Against the time measured here, it tells waiting behind
-/// the relay from the network between it and us. `None` without a usable id; no server is required to send these.
-pub fn relay_note(h: &reqwest::header::HeaderMap) -> Option<String> {
+/// What a relay in front of the server said about one reply: its request id (`X-Request-Id`, which finds the
+/// relay's own log line) and its share of the wait (the `relay` entry of `Server-Timing`: from the relay reading
+/// the request to having the reply head). Shown in logs as "中继请求 <id>，中继耗时 X.X 秒": against the time
+/// measured here, it tells waiting behind the relay from the network between it and us.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Relayed {
+    pub id: String,
+    pub ms: Option<f64>,
+    /// Origin (`scheme://host[:port]`) of the reply, which may differ from the address asked after redirects:
+    /// the relay that issued `id` is there. Set by [`Relayed::at`].
+    pub origin: Option<String>,
+}
+
+impl Relayed {
+    /// The reply came from `url` (the final one, after redirects).
+    pub fn at(mut self, url: &reqwest::Url) -> Self {
+        let o = url.origin();
+        self.origin = o.is_tuple().then(|| o.ascii_serialization());
+        self
+    }
+
+    /// The relay names and times its requests as piano does (16 hex digits and a `relay` timing), so it takes
+    /// playback reports (`crate::report`). A bare `X-Request-Id` is common to many servers and proxies.
+    pub fn takes_reports(&self) -> bool {
+        self.ms.is_some()
+            && self.origin.is_some()
+            && self.id.len() == 16
+            && self.id.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+}
+
+impl std::fmt::Display for Relayed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "中继请求 {}", self.id)?;
+        match self.ms {
+            Some(ms) => write!(f, "，中继耗时 {:.1} 秒", ms / 1000.0),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The relay behind a reply; `None` without a usable id. No server is required to send these headers.
+pub fn relayed(h: &reqwest::header::HeaderMap) -> Option<Relayed> {
     let id = h.get("x-request-id")?.to_str().ok()?;
     if id.is_empty() || id.len() > RELAY_ID_MAX || !id.bytes().all(|b| b.is_ascii_graphic()) {
         return None;
@@ -167,10 +206,16 @@ pub fn relay_note(h: &reqwest::header::HeaderMap) -> Option<String> {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| split_unquoted(v, ','))
         .find_map(relay_ms);
-    Some(match ms {
-        Some(ms) => format!("中继请求 {id}，中继耗时 {:.1} 秒", ms / 1000.0),
-        None => format!("中继请求 {id}"),
+    Some(Relayed {
+        id: id.to_owned(),
+        ms,
+        origin: None,
     })
+}
+
+/// [`relayed`] as the text logs carry.
+pub fn relay_note(h: &reqwest::header::HeaderMap) -> Option<String> {
+    relayed(h).map(|r| r.to_string())
 }
 
 /// Milliseconds of a `Server-Timing` metric named `relay` (`relay;dur=12.3`).
@@ -213,6 +258,37 @@ fn split_unquoted(s: &str, sep: char) -> Vec<&str> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn only_piano_style_relays_take_reports() {
+        let url = reqwest::Url::parse("https://media.example.com:8443/emby/Videos/1").unwrap();
+        let r = |id: &str, ms: Option<f64>| Relayed {
+            id: id.into(),
+            ms,
+            origin: None,
+        };
+        let piano = r("6b10c8dd0000000d", Some(1.0)).at(&url);
+        assert_eq!(
+            piano.origin.as_deref(),
+            Some("https://media.example.com:8443")
+        );
+        assert!(piano.takes_reports());
+        assert!(
+            !r("6b10c8dd0000000d", Some(1.0)).takes_reports(),
+            "no origin known"
+        );
+        assert!(
+            !r("6b10c8dd0000000d", None).at(&url).takes_reports(),
+            "no relay timing"
+        );
+        assert!(
+            !r("123e4567-e89b-12d3-a456-426614174000", Some(1.0))
+                .at(&url)
+                .takes_reports(),
+            "not piano's id"
+        );
+        assert!(!r("6b10c8dd0000000g", Some(1.0)).at(&url).takes_reports());
+    }
 
     #[test]
     fn relay_notes() {

@@ -1,12 +1,13 @@
 //! Playback reports to the relay: time to first frame, stalls and the first of a run of failed fetches, posted to
-//! `/__piano/report` on the server's origin. The client's log stays on the viewer's machine; this is how the relay's
+//! `/__piano/report` on the origin of the reply that named the relay request (after redirects, not necessarily the
+//! server's address). The client's log stays on the viewer's machine; this is how the relay's
 //! operator learns what the viewer saw. Sent only to a relay that times its requests as piano does
 //! ([`crate::status::Relayed::takes_reports`]), never to a plain server, and only while the setting is on.
 //! Fire and forget: a bounded queue, one try each, a short timeout, a budget against loops.
 
 use crate::status::Relayed;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -23,8 +24,11 @@ const WHY_MAX: usize = 80;
 const ITEM_MAX: usize = 64;
 
 pub struct Reporter {
-    tx: mpsc::Sender<(String, Value)>,
+    /// Each report with the number of times reporting had been turned off when it was queued.
+    tx: mpsc::Sender<(String, Value, u64)>,
     on: AtomicBool,
+    /// Times reporting was turned off: the sender drops what was queued before the latest, even if it is on again.
+    offs: Arc<AtomicU64>,
     /// Queued or being sent (for [`Reporter::flush`]).
     pending: Arc<AtomicUsize>,
     /// Start of the current budget window and the reports sent in it.
@@ -49,16 +53,20 @@ pub struct Stall<'a> {
 impl Reporter {
     /// Starts the sender; `on` is the setting.
     pub fn new(http: reqwest::Client, on: bool) -> Arc<Self> {
-        let (tx, mut rx) = mpsc::channel::<(String, Value)>(QUEUE);
+        let (tx, mut rx) = mpsc::channel::<(String, Value, u64)>(QUEUE);
         let pending = Arc::new(AtomicUsize::new(0));
-        let left = pending.clone();
+        let offs = Arc::new(AtomicU64::new(0));
+        let (left, offs_now) = (pending.clone(), offs.clone());
         tauri::async_runtime::spawn(async move {
-            while let Some((url, body)) = rx.recv().await {
-                let r = http.post(&url).timeout(TIMEOUT).json(&body).send().await;
-                match r {
-                    Ok(resp) if resp.status().is_success() => {}
-                    Ok(resp) => log::debug!("播放报告被中继拒绝：HTTP {}", resp.status().as_u16()),
-                    Err(e) => log::debug!("播放报告没发出去：{}", e.without_url()),
+            while let Some((url, body, offs)) = rx.recv().await {
+                if offs == offs_now.load(Ordering::SeqCst) {
+                    match http.post(&url).timeout(TIMEOUT).json(&body).send().await {
+                        Ok(resp) if resp.status().is_success() => {}
+                        Ok(resp) => {
+                            log::debug!("播放报告被中继拒绝：HTTP {}", resp.status().as_u16());
+                        }
+                        Err(e) => log::debug!("播放报告没发出去：{}", e.without_url()),
+                    }
                 }
                 left.fetch_sub(1, Ordering::SeqCst);
             }
@@ -66,12 +74,16 @@ impl Reporter {
         Arc::new(Self {
             tx,
             on: AtomicBool::new(on),
+            offs,
             pending,
             spent: Mutex::new((Instant::now(), 0)),
         })
     }
 
     pub fn set_on(&self, on: bool) {
+        if !on {
+            self.offs.fetch_add(1, Ordering::SeqCst);
+        }
         self.on.store(on, Ordering::Relaxed);
     }
 
@@ -106,7 +118,10 @@ impl Reporter {
         let Some(origin) = &relay.origin else { return };
         let url = format!("{origin}{PATH}");
         {
-            let mut spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
+            let mut spent = self
+                .spent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if spent.0.elapsed() >= WINDOW {
                 *spent = (Instant::now(), 0);
             }
@@ -117,7 +132,11 @@ impl Reporter {
         }
         // Full queue: the relay is slow or gone, and this report is not worth waiting for.
         self.pending.fetch_add(1, Ordering::SeqCst);
-        if self.tx.try_send((url, body)).is_err() {
+        if self
+            .tx
+            .try_send((url, body, self.offs.load(Ordering::SeqCst)))
+            .is_err()
+        {
             self.pending.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -159,12 +178,13 @@ fn stall_body(relay: &Relayed, s: &Stall<'_>) -> Value {
 }
 
 fn fail_body(relay: &Relayed, why: &str) -> Value {
-    let why: String = why
+    let kept: String = why
         .chars()
         .filter(|c| c.is_ascii_graphic() || *c == ' ')
-        .take(WHY_MAX)
         .collect();
-    json!({ "v": 1, "kind": "fail", "rid": relay.id, "why": if why.is_empty() { "unknown".into() } else { why } })
+    let why: String = kept.trim().chars().take(WHY_MAX).collect();
+    let why = why.trim_end();
+    json!({ "v": 1, "kind": "fail", "rid": relay.id, "why": if why.is_empty() { "unknown" } else { why } })
 }
 
 #[cfg(test)]
@@ -209,6 +229,17 @@ mod tests {
         assert_eq!(fail_body(&r, "HTTP 502")["why"], "HTTP 502");
         assert_eq!(fail_body(&r, "连接\n失败")["why"], "unknown");
         assert_eq!(
+            fail_body(&r, " 连接 失败 ")["why"],
+            "unknown",
+            "spaces alone"
+        );
+        assert_eq!(fail_body(&r, " HTTP 502 ")["why"], "HTTP 502");
+        assert_eq!(
+            fail_body(&r, &format!("{}HTTP 502", "连 ".repeat(100)))["why"],
+            "HTTP 502",
+            "leading spaces do not use up the limit"
+        );
+        assert_eq!(
             fail_body(&r, &"x".repeat(200))["why"]
                 .as_str()
                 .unwrap()
@@ -221,8 +252,8 @@ mod tests {
         r.spent.lock().unwrap().1
     }
 
-    /// Receives what a reporter posts, as (path, body).
-    async fn sink() -> (String, mpsc::UnboundedReceiver<(String, Value)>) {
+    /// Receives what a reporter posts, as (path, body), answering each after `delay`.
+    async fn sink(delay: Duration) -> (String, mpsc::UnboundedReceiver<(String, Value)>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
@@ -256,6 +287,7 @@ mod tests {
                         }
                         let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
                         let _ = tx.send((path, serde_json::from_str(body).unwrap_or(Value::Null)));
+                        tokio::time::sleep(delay).await;
                         let _ = s
                             .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
                             .await;
@@ -269,8 +301,8 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_reporting_relay_while_on_within_budget() {
-        let (base, mut rx) = sink().await;
-        let rep = Reporter::new(reqwest::Client::builder().no_proxy().build().unwrap(), true);
+        let (base, mut rx) = sink(Duration::ZERO).await;
+        let rep = reporter();
         let plain = Relayed {
             id: "abc".into(),
             ms: None,
@@ -286,6 +318,25 @@ mod tests {
         assert_eq!(
             body["rid"], "6b10c8dd0000000d",
             "the plain server's report was not sent"
+        );
+        let s = Stall {
+            item: "1",
+            ms: 1,
+            pos: 0,
+            seek: true,
+            kbps: None,
+            seeked: false,
+            paused: false,
+            gave_up: false,
+        };
+        rep.stall(&piano_at(&base), &s);
+        let (_, body) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (&body["kind"], &body["cause"]),
+            (&json!("stall"), &json!("seek"))
         );
         rep.set_on(false);
         rep.fail(&piano_at(&base), "off");
@@ -305,6 +356,81 @@ mod tests {
             assert_ne!(b["why"], "off", "nothing while off");
             got += 1;
         }
-        assert_eq!(got, BUDGET as usize - 1, "one was spent above");
+        assert_eq!(got, BUDGET as usize - 2, "two were spent above");
+    }
+
+    fn reporter() -> Arc<Reporter> {
+        Reporter::new(reqwest::Client::builder().no_proxy().build().unwrap(), true)
+    }
+
+    async fn first(rx: &mut mpsc::UnboundedReceiver<(String, Value)>) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+    }
+
+    #[tokio::test]
+    async fn flush_waits_for_a_slow_relay_but_not_forever() {
+        let (base, mut rx) = sink(Duration::from_millis(300)).await;
+        let rep = reporter();
+        rep.start(&piano_at(&base), "1", 1, 0);
+        let t = Instant::now();
+        rep.flush(Duration::from_secs(5)).await;
+        assert_eq!(
+            rep.pending.load(Ordering::SeqCst),
+            0,
+            "sent before flush returned"
+        );
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "returned once sent: {:?}",
+            t.elapsed()
+        );
+        first(&mut rx).await;
+
+        let (base, _rx) = sink(Duration::from_secs(30)).await;
+        rep.start(&piano_at(&base), "1", 1, 0);
+        let t = Instant::now();
+        rep.flush(Duration::from_millis(200)).await;
+        assert_eq!(
+            rep.pending.load(Ordering::SeqCst),
+            1,
+            "still waiting on the relay"
+        );
+        let waited = t.elapsed();
+        assert!(
+            waited >= Duration::from_millis(200) && waited < Duration::from_secs(2),
+            "gave up at the deadline: {waited:?}"
+        );
+    }
+
+    /// Turning reports off also drops the ones already queued: the setting means nothing more leaves.
+    #[tokio::test]
+    async fn off_drops_the_queue() {
+        let (base, mut rx) = sink(Duration::from_millis(300)).await;
+        let rep = reporter();
+        // Setting it on while on keeps the queue.
+        for _ in 0..2 {
+            rep.start(&piano_at(&base), "1", 1, 0);
+        }
+        first(&mut rx).await;
+        rep.set_on(true);
+        first(&mut rx).await;
+        for _ in 0..3 {
+            rep.start(&piano_at(&base), "1", 1, 0);
+        }
+        first(&mut rx).await;
+        rep.set_on(false);
+        rep.set_on(true); // back on before the queue drains: what was queued earlier still stays
+        rep.flush(Duration::from_secs(5)).await;
+        assert_eq!(rep.pending.load(Ordering::SeqCst), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), rx.recv())
+                .await
+                .is_err(),
+            "nothing sent after off"
+        );
     }
 }

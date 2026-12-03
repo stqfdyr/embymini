@@ -91,15 +91,21 @@ async fn request(
 ) -> Result<Value, Error> {
     let t0 = Instant::now();
     let (sent, retries) = send.await;
-    let r = match sent {
-        Err(e) => Err(net(&e)),
-        Ok(resp) => json_or_error(resp).await,
+    let (r, relay) = match sent {
+        Err(e) => (Err(net(&e)), None),
+        Ok(resp) => {
+            let relay = status::relay_note(resp.headers());
+            (json_or_error(resp).await, relay)
+        }
     };
     let took = t0.elapsed();
+    let via = relay.map(|n| format!("，{n}")).unwrap_or_default();
     match &r {
-        Err(e) => log::warn!("{method} {path} 失败（{took:.1?}，重试 {retries} 次）：{e}"),
-        Ok(_) if retries > 0 => log::info!("{method} {path} 重试 {retries} 次后成功（{took:.1?}）"),
-        Ok(_) if took >= SLOW => log::info!("{method} {path} 慢请求：{took:.1?}"),
+        Err(e) => log::warn!("{method} {path} 失败（{took:.1?}，重试 {retries} 次{via}）：{e}"),
+        Ok(_) if retries > 0 => {
+            log::info!("{method} {path} 重试 {retries} 次后成功（{took:.1?}{via}）")
+        }
+        Ok(_) if took >= SLOW => log::info!("{method} {path} 慢请求（{took:.1?}{via}）"),
         Ok(_) => {}
     }
     r

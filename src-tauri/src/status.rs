@@ -15,6 +15,7 @@
 //! Non-idempotent requests (POST) retry only when unreachable or on 429: otherwise the server may already have
 //! acted on them. Read-only POSTs use [`send_readonly`].
 //! The video cache proxy has its own retries (`stream.rs`: any 5xx is transient, chunks retry indefinitely).
+//! [`relay_note`] names the relay request behind a reply in logs, when a relay in front of the server says so.
 
 use std::time::Duration;
 
@@ -146,10 +147,103 @@ pub fn describe(code: u16, detail: &str) -> String {
     }
 }
 
+/// Longest request id [`relay_note`] repeats.
+const RELAY_ID_MAX: usize = 64;
+
+/// What a relay in front of the server said about this reply, for logs: its request id (`X-Request-Id`, which
+/// finds the relay's own log line) and its share of the wait (the `relay` entry of `Server-Timing`: from the
+/// relay reading the request to having the reply head). Against the time measured here, it tells waiting behind
+/// the relay from the network between it and us. `None` without a usable id; no server is required to send these.
+pub fn relay_note(h: &reqwest::header::HeaderMap) -> Option<String> {
+    let id = h.get("x-request-id")?.to_str().ok()?;
+    if id.is_empty() || id.len() > RELAY_ID_MAX || !id.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    let ms = h
+        .get_all("server-timing")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .find_map(relay_ms);
+    Some(match ms {
+        Some(ms) => format!("中继请求 {id}，中继耗时 {:.1} 秒", ms / 1000.0),
+        None => format!("中继请求 {id}"),
+    })
+}
+
+/// Milliseconds of a `Server-Timing` metric named `relay` (`relay;dur=12.3`).
+fn relay_ms(metric: &str) -> Option<f64> {
+    let mut params = metric.split(';').map(str::trim);
+    if !params.next()?.eq_ignore_ascii_case("relay") {
+        return None;
+    }
+    params
+        .filter_map(|p| p.split_once('='))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("dur"))?
+        .1
+        .trim()
+        .trim_matches('"')
+        .parse::<f64>()
+        .ok()
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn relay_notes() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let headers = |pairs: &[(&'static str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.append(*k, HeaderValue::from_str(v).unwrap());
+            }
+            h
+        };
+        assert_eq!(relay_note(&headers(&[])), None);
+        assert_eq!(
+            relay_note(&headers(&[("server-timing", "relay;dur=10")])),
+            None,
+            "no id, nothing to look up"
+        );
+        assert_eq!(
+            relay_note(&headers(&[("x-request-id", "6b10c8dd0000000d")])).as_deref(),
+            Some("中继请求 6b10c8dd0000000d")
+        );
+        assert_eq!(
+            relay_note(&headers(&[
+                ("x-request-id", "6b10c8dd0000000d"),
+                ("server-timing", "cfL4;desc=\"?rtt=1\", cfEdge;dur=3"),
+                ("server-timing", "RELAY; dur=3912.4"),
+            ]))
+            .as_deref(),
+            Some("中继请求 6b10c8dd0000000d，中继耗时 3.9 秒"),
+            "found among other metrics and header lines, any case"
+        );
+        for bad in [
+            "relay",
+            "relay;desc=x",
+            "relay;dur=-1",
+            "relay;dur=NaN",
+            "relay;dur=x",
+        ] {
+            assert_eq!(
+                relay_note(&headers(&[("x-request-id", "a1"), ("server-timing", bad)])).as_deref(),
+                Some("中继请求 a1"),
+                "{bad}"
+            );
+        }
+        for bad in ["", "a b", &"x".repeat(65)] {
+            assert_eq!(
+                relay_note(&headers(&[("x-request-id", bad)])),
+                None,
+                "{bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn classes_and_text() {

@@ -239,6 +239,13 @@ impl Images {
             })?;
             let status = resp.status();
             if !status.is_success() {
+                // 404 and 429 are routine; a 5xx is worth finding on the relay's side.
+                if status.is_server_error() {
+                    let via = crate::status::relay_note(resp.headers())
+                        .map(|n| format!("（{n}）"))
+                        .unwrap_or_default();
+                    log::warn!("取图失败：HTTP {}{via}", status.as_u16());
+                }
                 return Err(status.as_u16());
             }
             return resp.bytes().await.map(|b| b.to_vec()).map_err(|_| 502u16);

@@ -216,6 +216,9 @@ struct File {
     changed: watch::Sender<u64>,
     /// Upstream bytes for this file alone (the player's stall log; the top-bar speed uses the total).
     up: AtomicU64,
+    /// The relay request behind the latest upstream reply for this file ([`crate::status::relay_note`]), for the
+    /// failure and stall logs.
+    relay: Mutex<Option<String>>,
 }
 
 impl File {
@@ -262,6 +265,7 @@ impl File {
             }),
             changed: watch::Sender::new(0),
             up: AtomicU64::new(0),
+            relay: Mutex::new(None),
         }
     }
 
@@ -594,6 +598,12 @@ impl Stream {
         lock(&self.files)
             .get(name)
             .map_or(0, |f| f.up.load(Ordering::Relaxed))
+    }
+
+    /// The relay request behind the latest upstream reply for one registered file (see `File::relay`).
+    pub fn file_relay(&self, name: &str) -> Option<String> {
+        let f = lock(&self.files).get(name)?.clone();
+        lock(&f.relay).clone()
     }
 
     /// Registers a video and returns its local URL for mpv. `name` is the cache dir, the same for a file every time,
@@ -1214,7 +1224,7 @@ impl Stream {
     /// Requests [start, end] (None = to the end) with hedging: no data in 3 s starts another; the first with data wins.
     async fn open(&self, f: &File, start: u64, end: Option<u64>) -> Result<Opened, Fail> {
         let deadline = tokio::time::Instant::now() + OPEN_LIMIT;
-        let mut a: Attempt = Box::pin(self.attempt(&f.src, start, end));
+        let mut a: Attempt = Box::pin(self.attempt(f, start, end));
         let mut b: Option<Attempt> = None;
         let mut step = 0;
         let mut next = tokio::time::Instant::now() + Duration::from_secs(HEDGE[0]);
@@ -1233,7 +1243,7 @@ impl Stream {
                     if let Some(x) = b.take() {
                         a = x; // drop the older one
                     }
-                    b = Some(Box::pin(self.attempt(&f.src, start, end)));
+                    b = Some(Box::pin(self.attempt(f, start, end)));
                     step += 1;
                     next += Duration::from_secs(HEDGE[step.min(HEDGE.len() - 1)]);
                 }
@@ -1248,17 +1258,13 @@ impl Stream {
     }
 
     /// One request: send, follow redirects, check it is the asked range, wait for the first body chunk.
-    async fn attempt(
-        &self,
-        src: &Mutex<Src>,
-        start: u64,
-        end: Option<u64>,
-    ) -> Result<Opened, Fail> {
+    async fn attempt(&self, f: &File, start: u64, end: Option<u64>) -> Result<Opened, Fail> {
         let range = match end {
             Some(e) => format!("bytes={start}-{e}"),
             None => format!("bytes={start}-"),
         };
-        let mut resp = self.send(src, Some(&range)).await?;
+        let mut resp = self.send(&f.src, Some(&range)).await?;
+        *lock(&f.relay) = crate::status::relay_note(resp.headers());
         let st = resp.status().as_u16();
         let cr = resp
             .headers()
@@ -1505,7 +1511,11 @@ impl File {
         let mut st = self.st();
         // Log only the first of a run of failures (reset on success): a long outage retries every second.
         if st.fail.is_none() {
-            log::warn!("缓存代理向上游取数据失败：{why}");
+            let via = lock(&self.relay)
+                .as_deref()
+                .map(|n| format!("（{n}）"))
+                .unwrap_or_default();
+            log::warn!("缓存代理向上游取数据失败：{why}{via}");
         }
         let now = Instant::now();
         st.retry_at = Some(now + back);
@@ -1798,7 +1808,7 @@ mod tests {
                     "206 Partial Content"
                 };
                 let h = format!(
-                    "HTTP/1.1 {line}\r\ncontent-range: bytes {a}-{b}/{n}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 {line}\r\ncontent-range: bytes {a}-{b}/{n}\r\ncontent-length: {}\r\n{RELAYED}connection: close\r\n\r\n",
                     b - a + 1
                 );
                 if s.write_all(h.as_bytes()).await.is_err() {
@@ -2596,6 +2606,27 @@ mod tests {
         let d = retry_delays(&u, "/flaky");
         let ok = |d: &Duration| *d >= Duration::from_millis(1400) && *d < Duration::from_secs(3);
         assert!(d.len() == 2 && d.iter().all(ok), "{d:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The data replies of [`upstream`] come through a relay that names its requests.
+    const RELAYED: &str = "x-request-id: 6b10c8dd0000000d\r\nserver-timing: relay;dur=1500\r\n";
+
+    /// The failure and stall logs can name the relay request behind a file's latest upstream reply.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_relay_names_the_latest_upstream_request() {
+        let u = upstream(BLOCK as usize).await;
+        let dir = tmp("relay-note");
+        let s = Stream::start(&dir, false).unwrap();
+        let url = s.video("srv_41_a", &format!("{}/plain", u.base), &auth(&u));
+        assert_eq!(s.file_relay("srv_41_a"), None, "nothing asked yet");
+        let (st, _) = get(&url, Some("bytes=0-99"), false).await;
+        assert_eq!(st, 206);
+        assert_eq!(
+            s.file_relay("srv_41_a").as_deref(),
+            Some("中继请求 6b10c8dd0000000d，中继耗时 1.5 秒")
+        );
+        assert_eq!(s.file_relay("unknown"), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

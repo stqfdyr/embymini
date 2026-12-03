@@ -1252,6 +1252,10 @@ impl State {
         if let Some(why) = gave_up {
             let _ = write!(note, "，没等到恢复就{why}");
         }
+        // The latest reply, not necessarily one from the stall: enough to find that moment in the relay's log.
+        if let Some(relay) = self.cur_relay() {
+            let _ = write!(note, "，最近一次{relay}");
+        }
         Some(note)
     }
 
@@ -1260,6 +1264,13 @@ impl State {
         let s = self.stream.as_ref()?;
         let r = self.queue.get(self.cur?)?.ready.as_ref()?;
         Some(s.file_up_bytes(&r.name))
+    }
+
+    /// The relay request behind the current file's latest upstream reply (None without the proxy or a relay).
+    fn cur_relay(&self) -> Option<String> {
+        let s = self.stream.as_ref()?;
+        let r = self.queue.get(self.cur?)?.ready.as_ref()?;
+        s.file_relay(&r.name)
     }
 
     fn tracking(&self) -> bool {

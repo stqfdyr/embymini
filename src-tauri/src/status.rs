@@ -90,7 +90,7 @@ pub fn retry_wait(
 }
 
 /// Sends, retrying transient failures per the rules above (idempotency from the method). `build` makes a fresh
-/// request each time (a sent RequestBuilder is gone). Returns the last result and the number of retries.
+/// request each time (a sent `RequestBuilder` is gone). Returns the last result and the number of retries.
 pub async fn send(
     build: impl Fn() -> reqwest::RequestBuilder,
 ) -> (reqwest::Result<reqwest::Response>, usize) {
@@ -127,7 +127,8 @@ async fn send_as(
     }
 }
 
-/// Readable text for users. `detail` is the reply body: shown only when it is short plain text (not HTML or JSON).
+/// Readable text for users. `detail` is the reply body: shown, on one line, only when it is short plain text (not HTML
+/// or JSON).
 pub fn describe(code: u16, detail: &str) -> String {
     let what = match classify(code) {
         Class::Ok => "成功",
@@ -139,7 +140,12 @@ pub fn describe(code: u16, detail: &str) -> String {
         Class::Failed => "服务器内部出错",
         Class::Rejected => "请求被服务器拒绝",
     };
-    let d = detail.trim();
+    // One line in the UI: runs of whitespace and control characters become one space.
+    let d = detail
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     let plain = !d.is_empty() && d.chars().count() <= DETAIL_MAX && !d.starts_with(['<', '{', '[']);
     if plain {
         format!("{what}（{code}）：{d}")
@@ -346,6 +352,22 @@ mod tests {
                 "{bad}"
             );
         }
+        assert_eq!(
+            relayed(&headers(&[("x-request-id", &"x".repeat(64))])).map(|r| r.id.len()),
+            Some(64)
+        );
+        // An escaped quote does not end the quoted description.
+        assert_eq!(
+            relay_note(&headers(&[
+                ("x-request-id", "a1"),
+                (
+                    "server-timing",
+                    r#"cdn;desc="a\"b, relay;dur=9", relay;dur=2000"#
+                ),
+            ]))
+            .as_deref(),
+            Some("中继请求 a1，中继耗时 2.0 秒")
+        );
         for bad in ["", "a b", &"x".repeat(65)] {
             assert_eq!(
                 relay_note(&headers(&[("x-request-id", bad)])),
@@ -381,6 +403,11 @@ mod tests {
             "请求被服务器拒绝（400）：Value cannot be null."
         );
         assert_eq!(describe(404, "{\"a\":1}"), "服务器上找不到（404）");
+        assert_eq!(
+            describe(400, "Line one.\r\n\tLine two.\u{0}"),
+            "请求被服务器拒绝（400）：Line one. Line two.",
+            "one line in the UI"
+        );
         assert_eq!(
             describe(429, ""),
             "请求太频繁，服务器限流了，稍后再试（429）"

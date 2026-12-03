@@ -411,6 +411,13 @@ mod tests {
     async fn off_drops_the_queue() {
         let (base, mut rx) = sink(Duration::from_millis(300)).await;
         let rep = reporter();
+        // Setting it on while on keeps the queue.
+        for _ in 0..2 {
+            rep.start(&piano_at(&base), "1", 1, 0);
+        }
+        first(&mut rx).await;
+        rep.set_on(true);
+        first(&mut rx).await;
         for _ in 0..3 {
             rep.start(&piano_at(&base), "1", 1, 0);
         }

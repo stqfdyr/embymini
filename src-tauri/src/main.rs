@@ -6,6 +6,7 @@ mod danmaku;
 mod emby;
 mod images;
 mod player;
+mod report;
 mod status;
 mod stream;
 mod updater;
@@ -290,6 +291,7 @@ struct ConfigView {
     user_mpv_conf: String,
     update_proxy: Option<String>,
     cache_whole: bool,
+    relay_report: bool,
     /// Danmaku API address (may carry a token; only this machine's UI sees it) and blocked words.
     danmaku_api: String,
     danmaku_words: Vec<String>,
@@ -307,6 +309,7 @@ fn config_get(app: State<'_, App>) -> ConfigView {
         user_mpv_conf: app.user_mpv_conf().display().to_string(),
         update_proxy: c.update_proxy.clone(),
         cache_whole: c.cache_whole,
+        relay_report: c.relay_report,
         danmaku_api: c.danmaku.api.clone(),
         danmaku_words: c.danmaku.words.clone(),
         version: emby::VERSION,
@@ -413,6 +416,7 @@ fn settings_set(
     preload_percent: u8,
     update_proxy: Option<String>,
     cache_whole: bool,
+    relay_report: bool,
 ) -> Result<(), Error> {
     let update_proxy = update_proxy
         .map(|p| p.trim().to_owned())
@@ -427,9 +431,11 @@ fn settings_set(
         c.preload_percent = preload_percent.clamp(50, 99);
         c.update_proxy = update_proxy;
         c.cache_whole = cache_whole;
+        c.relay_report = relay_report;
     })?;
     if let Some(s) = &app.stream {
         s.set_whole(cache_whole);
+        s.set_reporting(relay_report);
     }
     Ok(())
 }
@@ -860,6 +866,9 @@ fn setup(app: &mut tauri::App, root: &std::path::Path) -> Result<(), Box<dyn std
     let images = images::Images::new(root.join("cache").join("images"), images::CAP, http.clone());
     images.start();
     let stream = stream::Stream::start(&root.join("cache"), cfg.cache_whole);
+    if let Some(s) = &stream {
+        s.report_to(report::Reporter::new(http.clone(), cfg.relay_report));
+    }
     app.manage(App {
         path,
         cfg: Mutex::new(cfg),

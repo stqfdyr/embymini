@@ -760,10 +760,15 @@ async fn finish(
         events,
         volume,
         reports,
+        stream,
         ..
     } = st;
     drop(reports);
     let _ = reporter.await;
+    // The stall the viewer quit on, if any, is queued for the relay; the app may exit right after Ended.
+    if let Some(s) = &stream {
+        s.flush_reports(Duration::from_secs(2)).await;
+    }
     crate::exit_mark("reported");
     log::info!("播放结束");
     let _ = events.send(Event::Ended { volume });
@@ -850,6 +855,8 @@ struct State {
     /// Between a seek event and the playback-restart that ends it.
     seeking: bool,
     stall: Option<Stall>,
+    /// When mpv began loading the current file (its start-file), until its first playback-restart.
+    loading: Option<Instant>,
 }
 
 /// Playback waiting for the cache (mpv's paused-for-cache), timed for the log.
@@ -902,6 +909,7 @@ impl State {
             restarted: false,
             seeking: false,
             stall: None,
+            loading: None,
         }
     }
 
@@ -1057,7 +1065,10 @@ impl State {
                     s.seeked = true;
                 }
             }
-            Some("playback-restart") => (self.seeking, self.restarted) = (false, true),
+            Some("playback-restart") => {
+                self.report_start();
+                (self.seeking, self.restarted) = (false, true);
+            }
             Some(ev @ ("start-file" | "file-loaded" | "end-file")) => {
                 self.on_file_event(ev, &v).await
             }
@@ -1103,6 +1114,7 @@ impl State {
                 self.end_stall("换集");
                 self.cur = Some(i);
                 (self.restarted, self.seeking) = (false, false);
+                self.loading = Some(Instant::now());
                 self.applied = None;
                 let labels: Vec<String> =
                     self.queue.iter().map(|e| episode_label(&e.item)).collect();
@@ -1131,12 +1143,16 @@ impl State {
                 });
             }
             ("end-file", Some(i)) => {
+                // A file that ended without playing has no time to first frame.
+                self.loading = None;
                 if v["reason"] == "error" {
                     self.fail(i, v["file_error"].as_str().unwrap_or("未知错误"));
                 } else {
                     self.stop(i);
                 }
             }
+            // Not one of ours: its first frame is not the current entry's.
+            ("start-file", None) => self.loading = None,
             _ => {}
         }
     }
@@ -1240,9 +1256,26 @@ impl State {
             "缓冲耗尽"
         };
         let mut note = format!("播放卡顿 {secs:.1} 秒（{cause}），位置 {:.0} 秒", self.pos);
-        if let Some(up) = self.cur_up() {
-            let rate = up.saturating_sub(s.up) as f64 / secs.max(0.001) / 1024.0;
+        let rate = self
+            .cur_up()
+            .map(|up| up.saturating_sub(s.up) as f64 / secs.max(0.001) / 1024.0);
+        if let Some(rate) = rate {
             let _ = write!(note, "，期间这一集上游 {rate:.0} KB/s");
+        }
+        if let Some((stream, name, item)) = self.cur_file() {
+            stream.report_stall(
+                name,
+                &crate::report::Stall {
+                    item,
+                    ms: (secs * 1000.0) as u64,
+                    pos: self.pos as u64,
+                    seek: s.seek,
+                    kbps: rate.map(|r| r as u64),
+                    seeked: s.seeked,
+                    paused: s.paused,
+                    gave_up: gave_up.is_some(),
+                },
+            );
         }
         for (on, what) in [(s.seeked, "，期间拖动过"), (s.paused, "，期间手动暂停过")]
         {
@@ -1260,6 +1293,21 @@ impl State {
         Some(note)
     }
 
+    /// Reports the time to first frame at the current file's first playback-restart.
+    fn report_start(&mut self) {
+        let Some(t) = self.loading.take() else { return };
+        if let Some((stream, name, item)) = self.cur_file() {
+            stream.report_start(name, item, t.elapsed().as_millis() as u64, self.pos as u64);
+        }
+    }
+
+    /// The cache proxy, the current file's name in it and its item id (None without the proxy).
+    fn cur_file(&self) -> Option<(&Stream, &str, &str)> {
+        let s = self.stream.as_ref()?;
+        let e = self.queue.get(self.cur?)?;
+        Some((s, e.ready.as_ref()?.name.as_str(), e.item.id.as_str()))
+    }
+
     /// The current file's upstream bytes through the cache proxy (None without the proxy).
     fn cur_up(&self) -> Option<u64> {
         let s = self.stream.as_ref()?;
@@ -1268,7 +1316,7 @@ impl State {
     }
 
     /// The relay request of the current file's latest open or failure (None without the proxy or a relay).
-    fn cur_relay(&self) -> Option<String> {
+    fn cur_relay(&self) -> Option<crate::status::Relayed> {
         let s = self.stream.as_ref()?;
         let r = self.queue.get(self.cur?)?.ready.as_ref()?;
         s.file_relay(&r.name)

@@ -89,6 +89,10 @@ pub struct Config {
     /// to ahead-only once, and a later choice sticks.
     #[serde(rename = "cacheWholeFile")]
     pub cache_whole: bool,
+    /// Send playback reports (time to first frame, stalls, failed fetches) to a piano relay in front of the server
+    /// (see report.rs). On by default: the viewer's log never leaves their machine, and this is how the relay's
+    /// operator sees playback.
+    pub relay_report: bool,
     /// Danmaku: API address, blocked words, display settings, manual matches.
     pub danmaku: crate::danmaku::Config,
 }
@@ -104,6 +108,7 @@ impl Default for Config {
             volume: None,
             update_proxy: None,
             cache_whole: false,
+            relay_report: true,
             danmaku: crate::danmaku::Config::default(),
         }
     }
@@ -407,6 +412,20 @@ mod tests {
             "{json}"
         );
         assert!(serde_json::from_str::<Config>(&json).unwrap().cache_whole);
+    }
+
+    /// Older configs lack the key: reports start on, and turning them off sticks.
+    #[test]
+    fn relay_reports_default_on() {
+        let old: Config = serde_json::from_str(r#"{"preloadPercent":90}"#).unwrap();
+        assert!(old.relay_report);
+        let json = serde_json::to_string(&Config {
+            relay_report: false,
+            ..old
+        })
+        .unwrap();
+        assert!(json.contains(r#""relayReport":false"#), "{json}");
+        assert!(!serde_json::from_str::<Config>(&json).unwrap().relay_report);
     }
 
     #[test]

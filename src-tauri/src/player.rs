@@ -639,6 +639,7 @@ impl Session {
         let (dm_tx, mut dm_rx) = mpsc::unbounded_channel();
         let mut st = State::new(emby, queue, wr, events, preload, reports, prepared);
         st.up_seen = stream.as_ref().map_or(0, Stream::up_bytes);
+        st.playback = stream.as_ref().map_or(0, Stream::begin);
         st.stream = stream;
         st.dm = danmaku.map(|ctx| Dm {
             ctx,
@@ -743,7 +744,7 @@ async fn finish(
             .iter()
             .filter_map(|e| e.ready.as_ref().map(|r| r.name.clone()))
             .collect();
-        s.idle(&names);
+        s.idle(st.playback, &names);
     }
     // mpv died before anything played (GPU init failure, crash) and we did not ask it to quit: never fail silently
     if !quit_sent && !st.failed_sent && !st.queue.iter().any(|e| e.started) {
@@ -847,6 +848,8 @@ struct State {
     /// Failed was already sent to the UI (no extra "unexpected exit" when mpv quits).
     failed_sent: bool,
     stream: Option<Stream>,
+    /// This playback's number from [`Stream::begin`], for [`Stream::idle`] at the end.
+    playback: u64,
     dm: Option<Dm>,
     /// Upstream bytes the cache proxy had last time (the top-bar speed is the difference).
     up_seen: u64,
@@ -904,6 +907,7 @@ impl State {
             pipe_broken: false,
             failed_sent: false,
             stream: None,
+            playback: 0,
             dm: None,
             up_seen: 0,
             restarted: false,

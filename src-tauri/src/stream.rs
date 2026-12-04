@@ -398,6 +398,9 @@ pub struct Inner {
     doomed: Mutex<HashSet<String>>,
     /// A delayed sweep retry is queued: one is enough, however many retains happen meanwhile.
     sweep_retry: AtomicBool,
+    /// Number of the latest playback ([`Stream::begin`]): an [`Stream::idle`] from an older one (its mpv quit late,
+    /// after the next playback had started) leaves the files alone.
+    playback: AtomicU64,
     /// Playback reports to the relay ([`Stream::report_to`]); unset in tests.
     reporter: OnceLock<Arc<Reporter>>,
 }
@@ -571,6 +574,7 @@ impl Stream {
             keys: Mutex::new(HashMap::new()),
             doomed: Mutex::new(HashSet::new()),
             sweep_retry: AtomicBool::new(false),
+            playback: AtomicU64::new(0),
             reporter: OnceLock::new(),
         }));
         let _ = std::fs::create_dir_all(&me.video);
@@ -955,9 +959,19 @@ impl Stream {
         });
     }
 
+    /// A playback starts: returns its number for [`Stream::idle`].
+    pub fn begin(&self) -> u64 {
+        self.playback.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     /// A playback ended (mpv quit): stops these files' downloads and keeps the cache. Otherwise whole-file mode
-    /// would finish the download after the player closed. Only these: a new playback may already have started.
-    pub fn idle(&self, names: &[String]) {
+    /// would finish the download after the player closed. Only these: a new playback may already have started. And none
+    /// once a newer playback has begun ([`Stream::begin`]): this mpv quitting late must not end the new one's prefetch.
+    pub fn idle(&self, playback: u64, names: &[String]) {
+        if self.playback.load(Ordering::Relaxed) != playback {
+            log::info!("播放器关得晚，新的播放已开始：不停它的下载");
+            return;
+        }
         let files: Vec<_> = {
             let all = lock(&self.files);
             names.iter().filter_map(|n| all.get(n).cloned()).collect()
@@ -3103,6 +3117,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(done(), [0, 38, 39]);
         assert_eq!(reqs(&u, "/f").len(), 2, "{:?}", reqs(&u, "/f"));
+        // A startup recount finishing late would have reset the cap, and the checks above would pass with no eviction
+        assert_eq!(
+            s.cap.load(Ordering::Relaxed),
+            BLOCK,
+            "startup recount overwrote the cap"
+        );
         drop(f);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3165,6 +3185,7 @@ mod tests {
         let u = upstream((10 * BLOCK) as usize).await;
         let dir = tmp("prefetch-idle");
         let s = Stream::start(&dir, true).unwrap();
+        let p = s.begin();
         // About 1.3 MB/s: a block takes 3 s
         let _ = s.video("srv_44_a", &format!("{}/pf-slow", u.base), &auth(&u));
         s.prefetch("srv_44_a");
@@ -3178,7 +3199,7 @@ mod tests {
             .await,
             "head and tail under way"
         );
-        s.idle(&["srv_44_a".to_owned()]);
+        s.idle(p, &["srv_44_a".to_owned()]);
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert!(!f.st().busy());
         assert_eq!(reqs(&u, "/pf-slow").len(), 2, "{:?}", reqs(&u, "/pf-slow"));
@@ -3187,7 +3208,7 @@ mod tests {
         s.prefetch("srv_45_a");
         let g = lock(&s.files).get("srv_45_a").unwrap().clone();
         assert!(until(|| reqs(&u, "/stall").len() == 1, 5).await);
-        s.idle(&["srv_45_a".to_owned()]);
+        s.idle(p, &["srv_45_a".to_owned()]);
         // Past the 3 s hedge and a retry's hold-off
         tokio::time::sleep(Duration::from_millis(4000)).await;
         assert!(!g.st().busy());
@@ -3197,10 +3218,34 @@ mod tests {
         s.prefetch("srv_49_a");
         let h = lock(&s.files).get("srv_49_a").unwrap().clone();
         assert!(until(|| h.st().fail.is_some(), 5).await);
-        s.idle(&["srv_49_a".to_owned()]);
+        s.idle(p, &["srv_49_a".to_owned()]);
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert_eq!(reqs(&u, "/flaky").len(), 1, "{:?}", reqs(&u, "/flaky"));
         drop((f, g, h));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An idle from a playback a newer one has replaced (its mpv quit late) leaves the newer one's prefetch running.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn late_idle_keeps_newer_prefetch() {
+        let u = upstream((10 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-late-idle");
+        let s = Stream::start(&dir, true).unwrap();
+        let old = s.begin();
+        let new = s.begin();
+        let _ = s.video("srv_52_a", &format!("{}/f", u.base), &auth(&u));
+        s.prefetch("srv_52_a");
+        s.idle(old, &["srv_52_a".to_owned()]);
+        let f = lock(&s.files).get("srv_52_a").unwrap().clone();
+        let done = || -> Vec<usize> {
+            let st = f.st();
+            (0..st.done.len()).filter(|&b| st.done[b]).collect()
+        };
+        assert!(until(|| done() == [0, 8, 9], 5).await, "{:?}", done());
+        // The newer playback's own idle still stops the file
+        s.idle(new, &["srv_52_a".to_owned()]);
+        assert_eq!(f.stops.load(Ordering::Relaxed), 1);
+        drop(f);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3291,7 +3336,7 @@ mod tests {
         );
         let first = dir.join("video/srv_14_a/0");
         assert!(until(|| first.exists(), 10).await);
-        s.idle(&["srv_14_a".into()]);
+        s.idle(s.begin(), &["srv_14_a".into()]);
         assert!(
             until(|| u.active.load(Ordering::SeqCst) == 0, 3).await,
             "still downloading after playback ended"

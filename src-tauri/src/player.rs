@@ -1061,6 +1061,7 @@ impl State {
                     return;
                 }
                 self.queue[i].ready = Some(r);
+                self.queue[i].failed = None; // a later failure notes again
                 self.load(i, "append-play").await;
                 self.sync_next_ready().await;
                 self.keep_cache();
@@ -3043,6 +3044,7 @@ mod tests {
         assert!(st.queue[1].preparing);
         st.on_prepared(1, After::Append, Ok(ready_for("e1"))).await;
         assert!(matches!(ev.try_recv(), Ok(Event::Preloaded { .. })));
+        assert_eq!(st.queue[1].failed, None, "a later failure is noted again");
         let got: Vec<Value> = commands(st, mpv)
             .await
             .into_iter()

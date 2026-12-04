@@ -1108,7 +1108,7 @@ impl State {
                 (self.seeking, self.restarted) = (false, true);
             }
             Some(ev @ ("start-file" | "file-loaded" | "end-file")) => {
-                self.on_file_event(ev, &v).await
+                self.on_file_event(ev, &v).await;
             }
             Some(_) => {}
         }
@@ -1145,30 +1145,7 @@ impl State {
             v["reason"].as_str().unwrap_or_default()
         );
         match (ev, entry) {
-            ("start-file", Some(i)) => {
-                // mpv may play the same entry again (playlist loop): a new playback, or every report is skipped
-                (self.queue[i].started, self.queue[i].stopped) = (false, false);
-                // Before moving on: the note reads the episode being left (its upstream bytes, its relay request).
-                self.end_stall("换集");
-                self.cur = Some(i);
-                (self.restarted, self.seeking) = (false, false);
-                self.loading = Some(Instant::now());
-                self.applied = None;
-                let labels: Vec<String> =
-                    self.queue.iter().map(|e| episode_label(&e.item)).collect();
-                self.send(json!([
-                    "script-message-to",
-                    "embymini",
-                    "episodes",
-                    json!(labels).to_string(),
-                    i.to_string()
-                ]))
-                .await;
-                self.pos = self.queue[i].start;
-                self.dur = 0.0;
-                self.sync_next_ready().await;
-                self.keep_cache();
-            }
+            ("start-file", Some(i)) => self.on_start_file(i).await,
             ("file-loaded", _) => {
                 let Some(i) = self.cur else { return };
                 // Only a loaded file counts as started; one that never loaded reports neither Playing nor Stopped
@@ -1193,6 +1170,31 @@ impl State {
             ("start-file", None) => self.loading = None,
             _ => {}
         }
+    }
+
+    /// mpv began loading entry i: a new playback of it, even of the same entry again.
+    async fn on_start_file(&mut self, i: usize) {
+        // mpv may play the same entry again (playlist loop): a new playback, or every report is skipped
+        (self.queue[i].started, self.queue[i].stopped) = (false, false);
+        // Before moving on: the note reads the episode being left (its upstream bytes, its relay request).
+        self.end_stall("换集");
+        self.cur = Some(i);
+        (self.restarted, self.seeking) = (false, false);
+        self.loading = Some(Instant::now());
+        self.applied = None;
+        let labels: Vec<String> = self.queue.iter().map(|e| episode_label(&e.item)).collect();
+        self.send(json!([
+            "script-message-to",
+            "embymini",
+            "episodes",
+            json!(labels).to_string(),
+            i.to_string()
+        ]))
+        .await;
+        self.pos = self.queue[i].start;
+        self.dur = 0.0;
+        self.sync_next_ready().await;
+        self.keep_cache();
     }
 
     /// `script-message` from our scripts (episode switching, the danmaku panel).
@@ -3084,6 +3086,46 @@ mod tests {
         st.on_stall(true);
         st.end_stall("换集");
         assert!(st.stall.is_none());
+    }
+
+    /// Time to first frame: counted from start-file to the file's first playback-restart, once (a later seek's restart
+    /// does not count again); a replay or the next entry counts afresh; an end-file before the first frame, or a
+    /// start-file that is not one of ours, drops it.
+    #[tokio::test]
+    async fn first_frame_timed_once_per_load() {
+        let (mut st, _mpv, _ev) = offline_state(2);
+        for (k, e) in st.queue.iter_mut().enumerate() {
+            e.ready = Some(ready_for(&format!("e{k}")));
+            e.entry_id = Some(7 + k as i64);
+        }
+        let start = |id: i64| json!({ "event": "start-file", "playlist_entry_id": id });
+        let restart = json!({ "event": "playback-restart" });
+        st.on_message(start(7)).await;
+        let t0 = st.loading.expect("timed from start-file");
+        st.on_message(json!({ "event": "file-loaded" })).await;
+        assert_eq!(st.loading, Some(t0), "file-loaded is not the first frame");
+        st.on_message(restart.clone()).await;
+        assert_eq!((st.loading, st.restarted), (None, true));
+        st.on_message(json!({ "event": "seek" })).await;
+        st.on_message(restart.clone()).await;
+        assert_eq!(st.loading, None);
+        // The same entry again, then the next one: each timed afresh
+        for id in [7, 8] {
+            st.on_message(
+                json!({ "event": "end-file", "playlist_entry_id": id - 1, "reason": "eof" }),
+            )
+            .await;
+            st.on_message(start(id)).await;
+            assert!(st.loading.is_some_and(|t| t >= t0), "{id}");
+            assert!(!st.restarted);
+        }
+        // Ended before its first frame, or something not ours started: nothing to report
+        st.on_message(json!({ "event": "end-file", "playlist_entry_id": 8, "reason": "error" }))
+            .await;
+        assert_eq!(st.loading, None);
+        st.on_message(start(8)).await;
+        st.on_message(start(99)).await;
+        assert_eq!(st.loading, None);
     }
 
     /// Playing / Progress (pause, resume) / Stopped go to the report task with the position; nothing before the

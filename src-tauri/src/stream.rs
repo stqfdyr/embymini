@@ -875,6 +875,8 @@ impl Stream {
     }
 
     /// Prefetches the next episode's first block and last two (mkv keeps its index at the end), so switching opens offline.
+    /// Transient failures are retried like a reader would; it ends once they are in, on a refusal, when the file is
+    /// retained away, after [`OPEN_LIMIT`], or when its downloads were stopped from outside ([`Stream::idle`]).
     pub fn prefetch(&self, name: &str) {
         let Some(f) = lock(&self.files).get(name).cloned() else {
             return;
@@ -883,22 +885,45 @@ impl Stream {
         tauri::async_runtime::spawn(async move {
             let mut rx = f.changed.subscribe();
             let t0 = Instant::now();
+            // When this prefetch last started a download: one that ended with neither data nor a failure was stopped
+            let mut started: Option<Instant> = None;
             loop {
                 let abort = {
                     let mut st = f.st();
-                    if let Some(size) = st.size {
-                        let n = blocks(size);
-                        let lo = n.saturating_sub(2);
-                        let a = me.ensure(&f, &mut st, lo, n.saturating_sub(1), Role::Preview);
-                        let b = me.ensure(&f, &mut st, 0, 0, Role::Preview);
-                        drop(st);
-                        abort_all(a.into_iter().chain(b));
+                    let want = match st.size.map(blocks) {
+                        Some(0) => return,
+                        Some(n) => [(n.saturating_sub(2), n - 1), (0, 0)],
+                        // Size unknown: the first block tells it
+                        None => [(0, 0), (0, 0)],
+                    };
+                    let missing: Vec<usize> = want
+                        .iter()
+                        .flat_map(|&(lo, hi)| lo..=hi)
+                        .filter(|&b| !st.done.get(b).copied().unwrap_or(false))
+                        .collect();
+                    let refused = matches!(st.fail, Some((Fail::Status(_), _)));
+                    if missing.is_empty()
+                        || refused
+                        || f.gone.load(Ordering::Relaxed)
+                        || t0.elapsed() > OPEN_LIMIT
+                    {
                         return;
                     }
-                    if st.fail.is_some() || t0.elapsed() > OPEN_LIMIT {
+                    let fetching = |st: &St| missing.iter().any(|&b| st.has(b) || st.previewing(b));
+                    let failed_since = |t| st.fail.as_ref().is_some_and(|(_, at)| *at >= t);
+                    if !fetching(&st) && started.is_some_and(|t| !failed_since(t)) {
                         return;
                     }
-                    me.ensure(&f, &mut st, 0, 0, Role::Preview)
+                    let mark = me.ids.load(Ordering::Relaxed);
+                    let mut abort = Vec::new();
+                    for (lo, hi) in want {
+                        abort.extend(me.ensure(&f, &mut st, lo, hi, Role::Preview));
+                    }
+                    // Only this loop adds tasks to this file under `st` here, so a newer id is one it just started
+                    if st.previews.iter().any(|p| p.t.id >= mark) {
+                        started = Some(Instant::now());
+                    }
+                    abort
                 };
                 abort_all(abort);
                 let _ = tokio::time::timeout(Duration::from_secs(1), rx.changed()).await;
@@ -2883,6 +2908,48 @@ mod tests {
         s.prefetch("srv_19_a");
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(reqs(&u, "/f").len(), 2, "{:?}", reqs(&u, "/f"));
+        drop(f);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A prefetch retries transient failures (a flaky relay) until the first block and the last two are in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetch_retries_transient_failures() {
+        let u = upstream((10 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-flaky");
+        let s = Stream::start(&dir, true).unwrap();
+        // The first two requests get 502
+        let _ = s.video("srv_43_a", &format!("{}/flaky", u.base), &auth(&u));
+        s.prefetch("srv_43_a");
+        let f = lock(&s.files).get("srv_43_a").unwrap().clone();
+        let done = || -> Vec<usize> {
+            let st = f.st();
+            (0..st.done.len()).filter(|&b| st.done[b]).collect()
+        };
+        assert!(until(|| done() == [0, 8, 9], 10).await, "{:?}", done());
+        assert_eq!(reqs(&u, "/flaky").len(), 4, "two 502s, then head and tail");
+        drop(f);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A prefetch stopped by `idle` (the playback ended) does not start its downloads again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_stops_prefetch() {
+        let u = upstream((10 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-idle");
+        let s = Stream::start(&dir, true).unwrap();
+        // About 1.3 MB/s: a block takes 3 s
+        let _ = s.video("srv_44_a", &format!("{}/pf-slow", u.base), &auth(&u));
+        s.prefetch("srv_44_a");
+        let f = lock(&s.files).get("srv_44_a").unwrap().clone();
+        assert!(
+            until(|| f.st().previews.len() == 2, 5).await,
+            "head and tail under way"
+        );
+        s.idle(&["srv_44_a".to_owned()]);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!f.st().busy());
+        assert_eq!(reqs(&u, "/pf-slow").len(), 2, "{:?}", reqs(&u, "/pf-slow"));
         drop(f);
         let _ = std::fs::remove_dir_all(dir);
     }

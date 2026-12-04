@@ -1199,6 +1199,10 @@ impl State {
         .await;
         self.pos = self.queue[i].start;
         self.dur = 0.0;
+        // A new playback tries the next episode afresh: an old failure would hold back the retry and silence the note
+        if let Some(n) = self.queue.get_mut(i + 1) {
+            n.failed = None;
+        }
         self.sync_next_ready().await;
         self.keep_cache();
     }
@@ -1378,8 +1382,8 @@ impl State {
 
     /// Whether a track announcement this episode is the user's choice. Not while the episode fell back to the server
     /// default: mpv's own pick before the first frame (mpv 0.40 announces it right after file-loaded) and the track we
-    /// set, whenever it lands (a slow `sub-add` delays it), are the fallback settling in. Anything else is the
-    /// user's and ends the hold.
+    /// set, whenever it lands (a slow `sub-add` delays it), are the fallback settling in; a fallback left to mpv
+    /// (`Auto`) holds the track mpv announces before the first frame. Anything else is the user's and ends the hold.
     fn user_pick(&mut self, sub: bool, t: Track) -> bool {
         let restarted = self.restarted;
         let held = if sub {
@@ -1389,6 +1393,10 @@ impl State {
         };
         match *held {
             None => true,
+            Some(Track::Auto) if !restarted => {
+                *held = Some(t);
+                false
+            }
             Some(f) if !restarted || f == t => false,
             Some(_) => {
                 *held = None;
@@ -3057,6 +3065,33 @@ mod tests {
         );
     }
 
+    /// Coming back to an episode is a new playback: its next episode's earlier preload failure no longer holds back the
+    /// retry or the OSD note (else a second failure ends playback with no warning).
+    #[tokio::test]
+    async fn replay_forgets_the_next_preload_failure() {
+        let (mut st, mpv, _ev) = offline_state(3);
+        for (k, e) in st.queue.iter_mut().enumerate() {
+            e.entry_id = Some(7 + k as i64);
+        }
+        st.queue[0].ready = Some(ready_for("e0"));
+        let start = json!({ "event": "start-file", "playlist_entry_id": 7 });
+        for _ in 0..2 {
+            st.on_message(start.clone()).await;
+            st.on_message(prop("duration", json!(100.0))).await;
+            st.on_message(prop("time-pos", json!(90.0))).await;
+            assert!(st.queue[1].preparing, "fetched at once");
+            st.on_prepared(1, After::Append, Err(Error::Other("502".into())))
+                .await;
+        }
+        let notes: Vec<Value> = commands(st, mpv)
+            .await
+            .into_iter()
+            .filter(|c| c[0] == "show-text")
+            .map(|c| c[1].clone())
+            .collect();
+        assert_eq!(notes, vec![json!("下一集加载失败：502"); 2]);
+    }
+
     /// A wait for the cache counts only after playback began (not the startup load, including a resume seek);
     /// it is labelled a seek load while a seek is loading, notes a seek or pause in between, and repeated
     /// "waiting" does not restart the clock.
@@ -3299,6 +3334,30 @@ mod tests {
                 vec![said(1, "eng")],
                 vec![],
                 2,
+            ),
+            // Left to mpv (Auto): the track it announced before the first frame is held, so hearing it again later
+            // (a resume seek, a slow open) is still not the user's
+            (
+                vec![audio(1, "eng"), audio(2, "jpn")],
+                Track::Auto,
+                vec![said(1, "eng")],
+                vec![said(1, "eng")],
+                2,
+            ),
+            // ...while one the user picks after the first frame counts
+            (
+                vec![audio(1, "eng"), audio(2, "jpn"), audio(3, "fre")],
+                Track::Auto,
+                vec![said(1, "eng")],
+                vec![said(2, "fre")],
+                3,
+            ),
+            (
+                vec![audio(1, "eng"), audio(2, "jpn"), audio(3, "fre")],
+                Track::Auto,
+                vec![],
+                vec![said(2, "fre")],
+                3,
             ),
             (
                 vec![audio(1, "eng"), audio(2, "jpn")],

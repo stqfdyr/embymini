@@ -224,6 +224,9 @@ struct File {
     gone: AtomicBool,
     /// Bumped by [`File::stop`] (under `st`): a prefetch started before it ends.
     stops: AtomicU64,
+    /// Upstream HTTP refusals ([`Fail::Status`]), bumped under `st` by [`File::failed`]. Unlike `St::fail`, a later success
+    /// does not clear it: a prefetch started before a refusal ends even if another range succeeded before it looked.
+    refusals: AtomicU64,
     dir: PathBuf,
     key: String,
     src: Mutex<Src>,
@@ -271,6 +274,7 @@ impl File {
         Self {
             gone: AtomicBool::new(false),
             stops: AtomicU64::new(0),
+            refusals: AtomicU64::new(0),
             dir,
             key: uuid::Uuid::new_v4().simple().to_string(),
             src: Mutex::new(src),
@@ -880,14 +884,15 @@ impl Stream {
     /// Prefetches the next episode's first block and last two (mkv keeps its index at the end), so switching opens offline.
     /// Each pass asks again for any of them that is missing with nobody fetching it ([`Stream::ensure`] holds off after
     /// failures), so transient failures and downloads that ended early are retried like a reader would; it ends once
-    /// they are in, on a refusal since it began, when the file is retained away, after [`OPEN_LIMIT`], or when the
-    /// file's downloads were stopped from outside ([`Stream::idle`]).
+    /// they are in, on a refusal since it began (even one a success elsewhere has cleared since), when the file is
+    /// retained away, after [`OPEN_LIMIT`], or when the file's downloads were stopped from outside ([`Stream::idle`]).
     pub fn prefetch(&self, name: &str) {
         let Some(f) = lock(&self.files).get(name).cloned() else {
             return;
         };
-        // Read before the loop starts: an idle right after this call stops it too
+        // Read before the loop starts: an idle or a refusal right after this call stops it too
         let stops = f.stops.load(Ordering::Relaxed);
+        let refusals = f.refusals.load(Ordering::Relaxed);
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
             let mut rx = f.changed.subscribe();
@@ -905,9 +910,10 @@ impl Stream {
                         .iter()
                         .flat_map(|&(lo, hi)| lo..=hi)
                         .all(|b| st.done.get(b).copied().unwrap_or(false));
-                    // `stops` is bumped under `st`, so a pass after an idle sees it before scheduling anything
+                    // `stops` and `refusals` are bumped under `st`, so a pass after an idle or a refusal sees it before
+                    // scheduling anything
                     if all_done
-                        || st.status_since(t0).is_some()
+                        || f.refusals.load(Ordering::Relaxed) != refusals
                         || f.gone.load(Ordering::Relaxed)
                         || f.stops.load(Ordering::Relaxed) != stops
                         || t0.elapsed() > OPEN_LIMIT
@@ -1659,6 +1665,9 @@ impl File {
         st.fail_reported |= report.is_some();
         if relay.is_some() {
             *lock(&self.relay) = relay;
+        }
+        if matches!(e, Fail::Status(_)) {
+            self.refusals.fetch_add(1, Ordering::Relaxed);
         }
         let now = Instant::now();
         st.retry_at = Some(now + back);
@@ -3023,6 +3032,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A refusal stops the prefetch even when a success on another range clears the file's failure before the loop
+    /// looks again (that success also lifts the hold-off, so the refused range would be asked again at once).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetch_stops_on_refusal_cleared_by_success() {
+        let u = upstream((10 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-cleared-403");
+        let s = Stream::start(&dir, true).unwrap();
+        // About 1.3 MB/s: a block takes 3 s
+        let _ = s.video("srv_49_a", &format!("{}/pf-slow", u.base), &auth(&u));
+        s.prefetch("srv_49_a");
+        let f = lock(&s.files).get("srv_49_a").unwrap().clone();
+        assert!(
+            until(|| f.st().previews.len() == 2, 5).await,
+            "head and tail under way"
+        );
+        // A refusal, then at once a success on another range (the main player, say): the loop wakes to a file with
+        // no failure on record
+        f.failed(None, Fail::Status(403), None);
+        f.learn(&s, 10 * BLOCK);
+        let tasks = f.st().previews.drain(..).map(|p| p.t).collect::<Vec<_>>();
+        abort_all(tasks);
+        f.bump();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(reqs(&u, "/pf-slow").len(), 2, "{:?}", reqs(&u, "/pf-slow"));
+        drop(f);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A refusal from before the prefetch (an expired token, since renewed) does not stop it.
     #[tokio::test(flavor = "multi_thread")]
     async fn prefetch_ignores_old_refusal() {
@@ -3031,13 +3068,14 @@ mod tests {
         let s = Stream::start(&dir, true).unwrap();
         let _ = s.video("srv_48_a", &format!("{}/f", u.base), &auth(&u));
         let f = lock(&s.files).get("srv_48_a").unwrap().clone();
-        f.st().fail = Some((Fail::Status(403), Instant::now()));
+        f.failed(None, Fail::Status(403), None);
         s.prefetch("srv_48_a");
         let done = || -> Vec<usize> {
             let st = f.st();
             (0..st.done.len()).filter(|&b| st.done[b]).collect()
         };
-        assert!(until(|| done() == [0, 8, 9], 5).await, "{:?}", done());
+        // After the refusal's 3 s hold-off
+        assert!(until(|| done() == [0, 8, 9], 8).await, "{:?}", done());
         drop(f);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3052,8 +3090,13 @@ mod tests {
         let _ = s.video("srv_44_a", &format!("{}/pf-slow", u.base), &auth(&u));
         s.prefetch("srv_44_a");
         let f = lock(&s.files).get("srv_44_a").unwrap().clone();
+        // Both tasks registered and their requests at the upstream (an abort before connecting would send none)
         assert!(
-            until(|| f.st().previews.len() == 2, 5).await,
+            until(
+                || f.st().previews.len() == 2 && reqs(&u, "/pf-slow").len() == 2,
+                5
+            )
+            .await,
             "head and tail under way"
         );
         s.idle(&["srv_44_a".to_owned()]);

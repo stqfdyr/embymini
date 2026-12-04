@@ -330,6 +330,11 @@ fn fail_reason(status: Option<u16>, mpv_error: &str) -> String {
     }
 }
 
+/// Upstream KB/s over a stall; `secs` floored at 1 ms so a stall that ends at once does not divide by zero.
+fn kbps(bytes: u64, secs: f64) -> f64 {
+    bytes as f64 / secs.max(0.001) / 1024.0
+}
+
 /// `loadfile` options. The title uses mpv's `%bytes%` form, so commas and equals signs in it stay intact.
 fn loadfile_opts(title: &str, start: f64) -> String {
     let mut o = format!("force-media-title=%{}%{title}", title.len());
@@ -1298,18 +1303,19 @@ impl State {
         }
     }
 
+    /// Ends the open stall: its log line, and the same numbers to the relay (`gave_up`: left before it recovered,
+    /// and how).
     fn stall_note(&mut self, gave_up: Option<&str>) -> Option<String> {
         let s = self.stall.take()?;
-        let secs = s.since.elapsed().as_secs_f64();
+        let took = s.since.elapsed();
+        let secs = took.as_secs_f64();
         let cause = if s.seek {
             "拖动后加载"
         } else {
             "缓冲耗尽"
         };
         let mut note = format!("播放卡顿 {secs:.1} 秒（{cause}），位置 {:.0} 秒", self.pos);
-        let rate = self
-            .cur_up()
-            .map(|up| up.saturating_sub(s.up) as f64 / secs.max(0.001) / 1024.0);
+        let rate = self.cur_up().map(|up| kbps(up.saturating_sub(s.up), secs));
         if let Some(rate) = rate {
             let _ = write!(note, "，期间这一集上游 {rate:.0} KB/s");
         }
@@ -1318,7 +1324,7 @@ impl State {
                 name,
                 &crate::report::Stall {
                     item,
-                    ms: (secs * 1000.0) as u64,
+                    ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
                     pos: self.pos as u64,
                     seek: s.seek,
                     kbps: rate.map(|r| r as u64),
@@ -3062,8 +3068,14 @@ mod tests {
         assert!(st.stall.is_none(), "startup is not a stall");
         st.on_message(json!({ "event": "playback-restart" })).await;
         assert_eq!(st.on_stall(false), None, "no stall to end");
-        st.on_stall(true);
-        let t0 = st.stall.as_ref().unwrap().since;
+        st.on_message(prop("paused-for-cache", json!(false))).await;
+        assert!(st.stall.is_none());
+        st.on_message(prop("paused-for-cache", json!(true))).await;
+        let t0 = st
+            .stall
+            .as_ref()
+            .expect("mpv's paused-for-cache starts it")
+            .since;
         st.on_stall(true);
         assert_eq!(st.stall.as_ref().unwrap().since, t0);
         let note = st.on_stall(false).unwrap();
@@ -3086,6 +3098,28 @@ mod tests {
         st.on_stall(true);
         st.end_stall("换集");
         assert!(st.stall.is_none());
+    }
+
+    /// With the cache proxy the stall line carries the current file's upstream rate (none fetched here: 0 KB/s).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stall_note_reads_the_current_file() {
+        let dir = std::env::temp_dir().join(format!("embymini-stall-{}", std::process::id()));
+        let (mut st, _mpv, _ev) = offline_state(1);
+        st.stream = Stream::start(&dir, false);
+        st.queue[0].ready = Some(ready_for("e0"));
+        (st.cur, st.applied, st.restarted) = (Some(0), Some(0), true);
+        st.on_stall(true);
+        let note = st.on_stall(false).unwrap();
+        assert!(note.ends_with("，期间这一集上游 0 KB/s"), "{note}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// KB/s over a stall: bytes over seconds, an instant stall counted as 1 ms.
+    #[test]
+    fn stall_rates() {
+        assert!((kbps(3 * 1024 * 2, 2.0) - 3.0).abs() < 1e-9);
+        assert!((kbps(1024, 0.0) - 1000.0).abs() < 1e-9);
+        assert!(kbps(0, 5.0).abs() < 1e-9);
     }
 
     /// Time to first frame: counted from start-file to the file's first playback-restart, once (a later seek's restart

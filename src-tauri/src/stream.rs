@@ -49,9 +49,9 @@ use crate::{lock, sub_total};
 /// Block size. Block files rather than one big sparse file: NTFS zero-fills synchronously when a non-sparse file is written far ahead.
 pub const BLOCK: u64 = 4 << 20;
 /// Ahead-only caching writes this many blocks past the main player's read position (64 MiB, about one mpv readahead).
-const AHEAD: u64 = 16;
+const AHEAD: usize = 16;
 /// A main-player read this close past the main task's write point waits for it; farther away it gets a new main task (a seek).
-const MAIN_NEAR: u64 = 2;
+const MAIN_NEAR: usize = 2;
 /// Preview / prefetch tasks per file; a new one cancels the oldest (previews only care about the latest position).
 const PREVIEWS: usize = 2;
 /// Hedging (seconds): with no body yet, start another request; later steps replace the older of the two.
@@ -68,7 +68,7 @@ const MAX_CAP: u64 = 20 << 30;
 /// Free space always left on the disk.
 const RESERVE: u64 = 10 << 30;
 /// Cap floor: even a nearly full disk must hold the window ahead, or nothing could be written at all.
-const MIN_CAP: u64 = 2 * AHEAD * BLOCK;
+const MIN_CAP: u64 = 2 * AHEAD as u64 * BLOCK;
 /// Subtitle cache cap.
 const SUBS_CAP: u64 = 200 << 20;
 const ROLE: &str = "x-embymini-role";
@@ -143,7 +143,7 @@ impl Fail {
 
 /// Why [`Stream::pump`] stopped.
 enum Stop {
-    /// Reached the requested end, or a block that is done / being written.
+    /// Reached the requested end, a block that is done / being written, or the main task was replaced.
     Hit,
     /// Ahead-only: [`AHEAD`] blocks past the read position; block b is left for later (connection released).
     Ahead(usize),
@@ -640,6 +640,7 @@ impl Stream {
         }
     }
 
+    /// The player stalled on one registered file.
     pub fn report_stall(&self, name: &str, s: &report::Stall<'_>) {
         if let Some((rep, relay)) = self.reporting(name) {
             rep.stall(&relay, s);
@@ -657,9 +658,7 @@ impl Stream {
     /// anchor in the relay's log, as for the stall log).
     fn reporting(&self, name: &str) -> Option<(Arc<Reporter>, Relayed)> {
         let rep = self.reporter.get()?.clone();
-        let f = lock(&self.files).get(name)?.clone();
-        let relay = lock(&f.relay).clone()?;
-        Some((rep, relay))
+        Some((rep, self.file_relay(name)?))
     }
 
     /// The relay request of one registered file's latest finished open or failure (see `File::relay`).
@@ -1180,7 +1179,7 @@ impl Stream {
         let near = st
             .main
             .as_ref()
-            .is_some_and(|m| m.at <= b && b <= m.at + MAIN_NEAR as usize);
+            .is_some_and(|m| m.at <= b && b <= m.at + MAIN_NEAR);
         if near || st.previewing(b) {
             return Vec::new();
         }
@@ -1201,7 +1200,7 @@ impl Stream {
                 };
                 return st.main.replace(m).map(|m| m.t).into_iter().collect();
             }
-            r => (r, hi),
+            Role::Preview => (Role::Preview, hi),
         };
         let mut old = Vec::new();
         // Previews only care about the latest position: when full, cancel the oldest (the main player's short tasks don't count)
@@ -1227,16 +1226,7 @@ impl Stream {
         };
         let mut rx = f.changed.subscribe();
         loop {
-            let r = async {
-                let o = self.open(&f, b as u64 * BLOCK, None).await?;
-                let n = f.learn(&self, o.total);
-                let relay = o.relay.clone();
-                self.pump(&f, o, b, n, Some(id))
-                    .await
-                    .map_err(|e| (e, relay))
-            }
-            .await;
-            match r {
+            match self.fetch(&f, b, None, usize::MAX, Some(id)).await {
                 Ok(Stop::Ahead(at)) => {
                     // Resume once the reader is within half the window: about 8 blocks per request, not one request per block
                     loop {
@@ -1244,24 +1234,25 @@ impl Stream {
                             return;
                         }
                         let rb = f.st().read_block();
-                        if !self.limited() || at <= rb + AHEAD as usize / 2 {
+                        if !self.limited() || at <= rb + AHEAD / 2 {
                             break;
                         }
                         let _ = tokio::time::timeout(Duration::from_secs(1), rx.changed()).await;
                     }
                 }
                 Ok(Stop::Hit) => {}
-                Err((e, relay)) if e.transient() => {
+                Err((e, relay)) => {
+                    let transient = e.transient();
+                    let wait = self.failed(&f, e, relay);
+                    if !transient {
+                        return;
+                    }
                     // Network error / 5xx: retry after the readers' hold-off (no growing backoff: a reader near this task
                     // waits for it, so it must not sleep longer than the reader was told); whole-file mode never stalls
-                    tokio::time::sleep(f.failed(self.reporter.get().map(|r| &**r), e, relay)).await;
+                    tokio::time::sleep(wait).await;
                     if !mine() {
                         return;
                     }
-                }
-                Err((e, relay)) => {
-                    f.failed(self.reporter.get().map(|r| &**r), e, relay);
-                    return;
                 }
             }
             // Hit a done block, reached the end, or retrying: continue at the next missing block after the read position
@@ -1281,18 +1272,32 @@ impl Stream {
         let _g = TaskGuard { f: f.clone(), id };
         let end = (hi as u64 + 1) * BLOCK;
         let end = f.st().size.map_or(end, |s| end.min(s)) - 1;
-        let r = async {
-            let o = self.open(&f, lo as u64 * BLOCK, Some(end)).await?;
-            let n = f.learn(&self, o.total);
-            let relay = o.relay.clone();
-            self.pump(&f, o, lo, (hi + 1).min(n), None)
-                .await
-                .map_err(|e| (e, relay))
+        if let Err((e, relay)) = self.fetch(&f, lo, Some(end), hi + 1, None).await {
+            self.failed(&f, e, relay);
         }
-        .await;
-        if let Err((e, relay)) = r {
-            f.failed(self.reporter.get().map(|r| &**r), e, relay);
-        }
+    }
+
+    /// One upstream request from block `lo` (to byte `end`; None = the file's end), written up to block `to`
+    /// (exclusive, capped at the file's block count). A failure carries the relay request it came from.
+    async fn fetch(
+        &self,
+        f: &Arc<File>,
+        lo: usize,
+        end: Option<u64>,
+        to: usize,
+        main: Option<u64>,
+    ) -> Result<Stop, (Fail, Relay)> {
+        let o = self.open(f, lo as u64 * BLOCK, end).await?;
+        let n = f.learn(self, o.total);
+        let relay = o.relay.clone();
+        self.pump(f, o, lo, to.min(n), main)
+            .await
+            .map_err(|e| (e, relay))
+    }
+
+    /// Records a download failure ([`File::failed`], reporting it when reports are set up); returns the readers' hold-off.
+    fn failed(&self, f: &File, e: Fail, relay: Relay) -> Duration {
+        f.failed(self.reporter.get().map(|r| &**r), e, relay)
     }
 
     /// The main task's next start: the first missing block (nobody writing or previewing it) from the read position,
@@ -1303,7 +1308,7 @@ impl Stream {
         let rb = st.read_block().min(n.saturating_sub(1));
         let free = |b: &usize| !st.has(*b) && !st.previewing(*b);
         if self.limited() {
-            return (rb..(rb + AHEAD as usize + 1).min(n)).find(free);
+            return (rb..(rb + AHEAD + 1).min(n)).find(free);
         }
         (rb..n).chain(0..rb).find(free)
     }
@@ -1311,7 +1316,8 @@ impl Stream {
     /// Ahead-only caching: whole-file caching is off in settings, or the cap is reached.
     fn limited(&self) -> bool {
         !self.whole.load(Ordering::Relaxed)
-            || self.total.load(Ordering::Relaxed) + AHEAD * BLOCK > self.cap.load(Ordering::Relaxed)
+            || self.total.load(Ordering::Relaxed) + AHEAD as u64 * BLOCK
+                > self.cap.load(Ordering::Relaxed)
     }
 
     /// Requests [start, end] (None = to the end) with hedging: no data in 3 s starts another; the first with data wins.
@@ -1333,8 +1339,8 @@ impl Stream {
                     Err((e, _)) if e.transient() => b = None,
                     r => break r,
                 },
-                _ = tokio::time::sleep_until(deadline) => break Err((Fail::Timeout, lock(&seen).clone())),
-                _ = tokio::time::sleep_until(next) => {
+                () = tokio::time::sleep_until(deadline) => break Err((Fail::Timeout, lock(&seen).clone())),
+                () = tokio::time::sleep_until(next) => {
                     if let Some(x) = b.take() {
                         a = x; // drop the older one
                     }
@@ -1490,7 +1496,7 @@ impl Stream {
         let io = |e: std::io::Error| Fail::Net(format!("写缓存失败：{e}"));
         for b in from..to {
             // Ahead-only: release the connection AHEAD blocks past the reader; an idle one dies to the 10 s read timeout or the relay's
-            if main.is_some() && self.limited() && b > f.st().read_block() + AHEAD as usize {
+            if main.is_some() && self.limited() && b > f.st().read_block() + AHEAD {
                 return Ok(Stop::Ahead(b));
             }
             let Some(mut w) = self.claim(f, b, main, size) else {
@@ -1553,7 +1559,7 @@ impl Stream {
         while self.total.load(Ordering::Relaxed) + len > cap {
             // never evict around the read position
             let rb = st.read_block();
-            let keep = rb.saturating_sub(2)..=rb + AHEAD as usize;
+            let keep = rb.saturating_sub(2)..=rb + AHEAD;
             let Some(victim) = (0..st.done.len())
                 .filter(|&k| st.done[k] && !keep.contains(&k))
                 .min_by_key(|&k| st.touched[k])
@@ -2199,10 +2205,7 @@ mod tests {
             let st = f.st();
             (0..st.done.len()).filter(|&b| st.done[b]).collect()
         };
-        let want: Vec<usize> = (0..=AHEAD as usize)
-            .chain([20])
-            .chain(30..=30 + AHEAD as usize)
-            .collect();
+        let want: Vec<usize> = (0..=AHEAD).chain([20]).chain(30..=30 + AHEAD).collect();
         assert_eq!(done, want);
         // Seeking back behind the main task starts a new one there instead of waiting for it
         let at = 25 * BLOCK;
@@ -2457,7 +2460,7 @@ mod tests {
         let _ = get(&a, Some("bytes=0-9"), false).await;
         let f = lock(&s.files).get("srv_10_a").unwrap().clone();
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let n = f.st().done.iter().filter(|d| **d).count() as u64;
+        let n = f.st().done.iter().filter(|d| **d).count();
         assert!(n <= AHEAD + 2, "still writing past the cap: {n} blocks");
         drop(f);
         let _ = std::fs::remove_dir_all(dir);
@@ -2477,7 +2480,7 @@ mod tests {
             (0..st.done.len()).filter(|&b| st.done[b]).collect()
         };
         assert!(
-            until(|| done(&f).len() == AHEAD as usize + 1, 5).await,
+            until(|| done(&f).len() == AHEAD + 1, 5).await,
             "{:?}",
             done(&f)
         );
@@ -2498,7 +2501,7 @@ mod tests {
         .await;
         // Reading cached blocks wakes nobody: the parked task re-checks once a second
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(done(&f).len(), AHEAD as usize + 1);
+        assert_eq!(done(&f).len(), AHEAD + 1);
         let _ = get(
             &url,
             Some(&format!("bytes={}-{}", 10 * BLOCK, 10 * BLOCK + 9)),
@@ -2619,11 +2622,7 @@ mod tests {
         };
         let _ = get(&url, Some("bytes=0-9"), false).await;
         // Everything near the reader is kept, so the window ahead is written over the cap
-        assert!(
-            until(|| done().len() == AHEAD as usize + 1, 5).await,
-            "{:?}",
-            done()
-        );
+        assert!(until(|| done().len() == AHEAD + 1, 5).await, "{:?}", done());
         let at = 30 * BLOCK;
         let _ = get(&url, Some(&format!("bytes={at}-{}", at + 9)), false).await;
         assert!(
@@ -2693,7 +2692,7 @@ mod tests {
         };
         assert!(ensure(0, Role::Main).is_empty());
         // Within MAIN_NEAR blocks past the main task's write point: wait for it, nothing new
-        assert!(ensure(MAIN_NEAR as usize, Role::Main).is_empty());
+        assert!(ensure(MAIN_NEAR, Role::Main).is_empty());
         assert!(slots().is_empty(), "{:?}", slots());
         // Young main task: the far read gets blocks 40–41 on the side, the main task stays at 0
         assert!(ensure(40, Role::Main).is_empty());

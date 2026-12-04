@@ -49,9 +49,9 @@ use crate::{lock, sub_total};
 /// Block size. Block files rather than one big sparse file: NTFS zero-fills synchronously when a non-sparse file is written far ahead.
 pub const BLOCK: u64 = 4 << 20;
 /// Ahead-only caching writes this many blocks past the main player's read position (64 MiB, about one mpv readahead).
-const AHEAD: u64 = 16;
+const AHEAD: usize = 16;
 /// A main-player read this close past the main task's write point waits for it; farther away it gets a new main task (a seek).
-const MAIN_NEAR: u64 = 2;
+const MAIN_NEAR: usize = 2;
 /// Preview / prefetch tasks per file; a new one cancels the oldest (previews only care about the latest position).
 const PREVIEWS: usize = 2;
 /// Hedging (seconds): with no body yet, start another request; later steps replace the older of the two.
@@ -68,7 +68,7 @@ const MAX_CAP: u64 = 20 << 30;
 /// Free space always left on the disk.
 const RESERVE: u64 = 10 << 30;
 /// Cap floor: even a nearly full disk must hold the window ahead, or nothing could be written at all.
-const MIN_CAP: u64 = 2 * AHEAD * BLOCK;
+const MIN_CAP: u64 = 2 * AHEAD as u64 * BLOCK;
 /// Subtitle cache cap.
 const SUBS_CAP: u64 = 200 << 20;
 const ROLE: &str = "x-embymini-role";
@@ -143,7 +143,7 @@ impl Fail {
 
 /// Why [`Stream::pump`] stopped.
 enum Stop {
-    /// Reached the requested end, or a block that is done / being written.
+    /// Reached the requested end, a block that is done / being written, or the main task was replaced.
     Hit,
     /// Ahead-only: [`AHEAD`] blocks past the read position; block b is left for later (connection released).
     Ahead(usize),
@@ -206,6 +206,14 @@ impl St {
         self.previews.iter().any(|p| p.blocks.contains(&b))
     }
 
+    /// Preview and prefetch tasks holding one of the [`PREVIEWS`] slots (the main player's short tasks hold none).
+    fn side_tasks(&self) -> usize {
+        self.previews
+            .iter()
+            .filter(|p| p.role != Role::Main)
+            .count()
+    }
+
     fn busy(&self) -> bool {
         self.main.is_some() || !self.previews.is_empty()
     }
@@ -222,6 +230,11 @@ impl St {
 struct File {
     /// Dropped by retain (directory being deleted): connected readers stop scheduling downloads and disconnect.
     gone: AtomicBool,
+    /// Bumped by [`File::stop`] (under `st`): a prefetch started before it ends.
+    stops: AtomicU64,
+    /// Upstream HTTP refusals ([`Fail::Status`]), bumped under `st` by [`File::failed`]. Unlike `St::fail`, a later success
+    /// does not clear it: a prefetch started before a refusal ends even if another range succeeded before it looked.
+    refusals: AtomicU64,
     dir: PathBuf,
     key: String,
     src: Mutex<Src>,
@@ -268,6 +281,8 @@ impl File {
         }
         Self {
             gone: AtomicBool::new(false),
+            stops: AtomicU64::new(0),
+            refusals: AtomicU64::new(0),
             dir,
             key: uuid::Uuid::new_v4().simple().to_string(),
             src: Mutex::new(src),
@@ -295,9 +310,10 @@ impl File {
         self.dir.join(b.to_string())
     }
 
-    /// Stops all of this file's downloads (the cache stays).
+    /// Stops all of this file's downloads (the cache stays) and ends its prefetch.
     fn stop(&self) {
         let mut st = self.st();
+        self.stops.fetch_add(1, Ordering::Relaxed);
         let tasks: Vec<_> = st
             .main
             .take()
@@ -382,6 +398,9 @@ pub struct Inner {
     doomed: Mutex<HashSet<String>>,
     /// A delayed sweep retry is queued: one is enough, however many retains happen meanwhile.
     sweep_retry: AtomicBool,
+    /// Number of the latest playback ([`Stream::begin`]): an [`Stream::idle`] from an older one (its mpv quit late,
+    /// after the next playback had started) leaves the files alone.
+    playback: AtomicU64,
     /// Playback reports to the relay ([`Stream::report_to`]); unset in tests.
     reporter: OnceLock<Arc<Reporter>>,
 }
@@ -555,6 +574,7 @@ impl Stream {
             keys: Mutex::new(HashMap::new()),
             doomed: Mutex::new(HashSet::new()),
             sweep_retry: AtomicBool::new(false),
+            playback: AtomicU64::new(0),
             reporter: OnceLock::new(),
         }));
         let _ = std::fs::create_dir_all(&me.video);
@@ -640,6 +660,7 @@ impl Stream {
         }
     }
 
+    /// The player stalled on one registered file.
     pub fn report_stall(&self, name: &str, s: &report::Stall<'_>) {
         if let Some((rep, relay)) = self.reporting(name) {
             rep.stall(&relay, s);
@@ -657,9 +678,7 @@ impl Stream {
     /// anchor in the relay's log, as for the stall log).
     fn reporting(&self, name: &str) -> Option<(Arc<Reporter>, Relayed)> {
         let rep = self.reporter.get()?.clone();
-        let f = lock(&self.files).get(name)?.clone();
-        let relay = lock(&f.relay).clone()?;
-        Some((rep, relay))
+        Some((rep, self.file_relay(name)?))
     }
 
     /// The relay request of one registered file's latest finished open or failure (see `File::relay`).
@@ -875,10 +894,17 @@ impl Stream {
     }
 
     /// Prefetches the next episode's first block and last two (mkv keeps its index at the end), so switching opens offline.
+    /// Each pass asks again for any of them that is missing with nobody fetching it ([`Stream::ensure`] holds off after
+    /// failures), so transient failures and downloads that ended early are retried like a reader would; it ends once
+    /// they are in, on a refusal since it began (even one a success elsewhere has cleared since), when the file is
+    /// retained away, after [`OPEN_LIMIT`], or when the file's downloads were stopped from outside ([`Stream::idle`]).
     pub fn prefetch(&self, name: &str) {
         let Some(f) = lock(&self.files).get(name).cloned() else {
             return;
         };
+        // Read before the loop starts: an idle or a refusal right after this call stops it too
+        let stops = f.stops.load(Ordering::Relaxed);
+        let refusals = f.refusals.load(Ordering::Relaxed);
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
             let mut rx = f.changed.subscribe();
@@ -886,19 +912,46 @@ impl Stream {
             loop {
                 let abort = {
                     let mut st = f.st();
-                    if let Some(size) = st.size {
-                        let n = blocks(size);
-                        let lo = n.saturating_sub(2);
-                        let a = me.ensure(&f, &mut st, lo, n.saturating_sub(1), Role::Preview);
-                        let b = me.ensure(&f, &mut st, 0, 0, Role::Preview);
-                        drop(st);
-                        abort_all(a.into_iter().chain(b));
+                    let want = match st.size.map(blocks) {
+                        Some(0) => return,
+                        Some(n) => [(n.saturating_sub(2), n - 1), (0, 0)],
+                        // Size unknown: the first block tells it
+                        None => [(0, 0), (0, 0)],
+                    };
+                    let all_done = want
+                        .iter()
+                        .flat_map(|&(lo, hi)| lo..=hi)
+                        .all(|b| st.done.get(b).copied().unwrap_or(false));
+                    // `stops` and `refusals` are bumped under `st`, so a pass after an idle or a refusal sees it before
+                    // scheduling anything
+                    if all_done
+                        || f.refusals.load(Ordering::Relaxed) != refusals
+                        || f.gone.load(Ordering::Relaxed)
+                        || f.stops.load(Ordering::Relaxed) != stops
+                        || t0.elapsed() > OPEN_LIMIT
+                    {
                         return;
                     }
-                    if st.fail.is_some() || t0.elapsed() > OPEN_LIMIT {
-                        return;
+                    // Each range from its first block nobody has or fetches: `ensure` skips a range whose first block is
+                    // cached or being written
+                    let starts: Vec<_> = want
+                        .iter()
+                        .filter_map(|&(lo, hi)| {
+                            (lo..=hi)
+                                .find(|&b| !st.has(b) && !st.previewing(b))
+                                .map(|b| (b, hi))
+                        })
+                        .collect();
+                    // Only into a free slot: `ensure` would cancel the oldest, and thumbnails matter more than the next
+                    // episode (the next pass, woken when a task ends, takes the slot they free)
+                    let mut abort = Vec::new();
+                    for (lo, hi) in starts {
+                        if st.side_tasks() >= PREVIEWS {
+                            break;
+                        }
+                        abort.extend(me.ensure(&f, &mut st, lo, hi, Role::Preview));
                     }
-                    me.ensure(&f, &mut st, 0, 0, Role::Preview)
+                    abort
                 };
                 abort_all(abort);
                 let _ = tokio::time::timeout(Duration::from_secs(1), rx.changed()).await;
@@ -906,9 +959,19 @@ impl Stream {
         });
     }
 
+    /// A playback starts: returns its number for [`Stream::idle`].
+    pub fn begin(&self) -> u64 {
+        self.playback.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     /// A playback ended (mpv quit): stops these files' downloads and keeps the cache. Otherwise whole-file mode
-    /// would finish the download after the player closed. Only these: a new playback may already have started.
-    pub fn idle(&self, names: &[String]) {
+    /// would finish the download after the player closed. Only these: a new playback may already have started. And none
+    /// once a newer playback has begun ([`Stream::begin`]): this mpv quitting late must not end the new one's prefetch.
+    pub fn idle(&self, playback: u64, names: &[String]) {
+        if self.playback.load(Ordering::Relaxed) != playback {
+            log::info!("播放器关得晚，新的播放已开始：不停它的下载");
+            return;
+        }
         let files: Vec<_> = {
             let all = lock(&self.files);
             names.iter().filter_map(|n| all.get(n).cloned()).collect()
@@ -1155,7 +1218,7 @@ impl Stream {
         let near = st
             .main
             .as_ref()
-            .is_some_and(|m| m.at <= b && b <= m.at + MAIN_NEAR as usize);
+            .is_some_and(|m| m.at <= b && b <= m.at + MAIN_NEAR);
         if near || st.previewing(b) {
             return Vec::new();
         }
@@ -1176,13 +1239,12 @@ impl Stream {
                 };
                 return st.main.replace(m).map(|m| m.t).into_iter().collect();
             }
-            r => (r, hi),
+            Role::Preview => (Role::Preview, hi),
         };
         let mut old = Vec::new();
         // Previews only care about the latest position: when full, cancel the oldest (the main player's short tasks don't count)
-        let side = |p: &Preview| p.role != Role::Main;
-        if st.previews.iter().filter(|p| side(p)).count() >= PREVIEWS
-            && let Some(k) = st.previews.iter().position(side)
+        if st.side_tasks() >= PREVIEWS
+            && let Some(k) = st.previews.iter().position(|p| p.role != Role::Main)
         {
             old.push(st.previews.remove(k).t);
         }
@@ -1202,16 +1264,7 @@ impl Stream {
         };
         let mut rx = f.changed.subscribe();
         loop {
-            let r = async {
-                let o = self.open(&f, b as u64 * BLOCK, None).await?;
-                let n = f.learn(&self, o.total);
-                let relay = o.relay.clone();
-                self.pump(&f, o, b, n, Some(id))
-                    .await
-                    .map_err(|e| (e, relay))
-            }
-            .await;
-            match r {
+            match self.fetch(&f, b, None, usize::MAX, Some(id)).await {
                 Ok(Stop::Ahead(at)) => {
                     // Resume once the reader is within half the window: about 8 blocks per request, not one request per block
                     loop {
@@ -1219,24 +1272,25 @@ impl Stream {
                             return;
                         }
                         let rb = f.st().read_block();
-                        if !self.limited() || at <= rb + AHEAD as usize / 2 {
+                        if !self.limited() || at <= rb + AHEAD / 2 {
                             break;
                         }
                         let _ = tokio::time::timeout(Duration::from_secs(1), rx.changed()).await;
                     }
                 }
                 Ok(Stop::Hit) => {}
-                Err((e, relay)) if e.transient() => {
+                Err((e, relay)) => {
+                    let transient = e.transient();
+                    let wait = self.failed(&f, e, relay);
+                    if !transient {
+                        return;
+                    }
                     // Network error / 5xx: retry after the readers' hold-off (no growing backoff: a reader near this task
                     // waits for it, so it must not sleep longer than the reader was told); whole-file mode never stalls
-                    tokio::time::sleep(f.failed(self.reporter.get().map(|r| &**r), e, relay)).await;
+                    tokio::time::sleep(wait).await;
                     if !mine() {
                         return;
                     }
-                }
-                Err((e, relay)) => {
-                    f.failed(self.reporter.get().map(|r| &**r), e, relay);
-                    return;
                 }
             }
             // Hit a done block, reached the end, or retrying: continue at the next missing block after the read position
@@ -1256,18 +1310,32 @@ impl Stream {
         let _g = TaskGuard { f: f.clone(), id };
         let end = (hi as u64 + 1) * BLOCK;
         let end = f.st().size.map_or(end, |s| end.min(s)) - 1;
-        let r = async {
-            let o = self.open(&f, lo as u64 * BLOCK, Some(end)).await?;
-            let n = f.learn(&self, o.total);
-            let relay = o.relay.clone();
-            self.pump(&f, o, lo, (hi + 1).min(n), None)
-                .await
-                .map_err(|e| (e, relay))
+        if let Err((e, relay)) = self.fetch(&f, lo, Some(end), hi + 1, None).await {
+            self.failed(&f, e, relay);
         }
-        .await;
-        if let Err((e, relay)) = r {
-            f.failed(self.reporter.get().map(|r| &**r), e, relay);
-        }
+    }
+
+    /// One upstream request from block `lo` (to byte `end`; None = the file's end), written up to block `to`
+    /// (exclusive, capped at the file's block count). A failure carries the relay request it came from.
+    async fn fetch(
+        &self,
+        f: &Arc<File>,
+        lo: usize,
+        end: Option<u64>,
+        to: usize,
+        main: Option<u64>,
+    ) -> Result<Stop, (Fail, Relay)> {
+        let o = self.open(f, lo as u64 * BLOCK, end).await?;
+        let n = f.learn(self, o.total);
+        let relay = o.relay.clone();
+        self.pump(f, o, lo, to.min(n), main)
+            .await
+            .map_err(|e| (e, relay))
+    }
+
+    /// Records a download failure ([`File::failed`], reporting it when reports are set up); returns the readers' hold-off.
+    fn failed(&self, f: &File, e: Fail, relay: Relay) -> Duration {
+        f.failed(self.reporter.get().map(|r| &**r), e, relay)
     }
 
     /// The main task's next start: the first missing block (nobody writing or previewing it) from the read position,
@@ -1278,7 +1346,7 @@ impl Stream {
         let rb = st.read_block().min(n.saturating_sub(1));
         let free = |b: &usize| !st.has(*b) && !st.previewing(*b);
         if self.limited() {
-            return (rb..(rb + AHEAD as usize + 1).min(n)).find(free);
+            return (rb..(rb + AHEAD + 1).min(n)).find(free);
         }
         (rb..n).chain(0..rb).find(free)
     }
@@ -1286,7 +1354,8 @@ impl Stream {
     /// Ahead-only caching: whole-file caching is off in settings, or the cap is reached.
     fn limited(&self) -> bool {
         !self.whole.load(Ordering::Relaxed)
-            || self.total.load(Ordering::Relaxed) + AHEAD * BLOCK > self.cap.load(Ordering::Relaxed)
+            || self.total.load(Ordering::Relaxed) + AHEAD as u64 * BLOCK
+                > self.cap.load(Ordering::Relaxed)
     }
 
     /// Requests [start, end] (None = to the end) with hedging: no data in 3 s starts another; the first with data wins.
@@ -1308,8 +1377,8 @@ impl Stream {
                     Err((e, _)) if e.transient() => b = None,
                     r => break r,
                 },
-                _ = tokio::time::sleep_until(deadline) => break Err((Fail::Timeout, lock(&seen).clone())),
-                _ = tokio::time::sleep_until(next) => {
+                () = tokio::time::sleep_until(deadline) => break Err((Fail::Timeout, lock(&seen).clone())),
+                () = tokio::time::sleep_until(next) => {
                     if let Some(x) = b.take() {
                         a = x; // drop the older one
                     }
@@ -1465,7 +1534,7 @@ impl Stream {
         let io = |e: std::io::Error| Fail::Net(format!("写缓存失败：{e}"));
         for b in from..to {
             // Ahead-only: release the connection AHEAD blocks past the reader; an idle one dies to the 10 s read timeout or the relay's
-            if main.is_some() && self.limited() && b > f.st().read_block() + AHEAD as usize {
+            if main.is_some() && self.limited() && b > f.st().read_block() + AHEAD {
                 return Ok(Stop::Ahead(b));
             }
             let Some(mut w) = self.claim(f, b, main, size) else {
@@ -1510,8 +1579,10 @@ impl Stream {
     }
 
     /// Claims block b for writing; None if it is done, being written, or this main task was replaced. Over the cap it
-    /// first evicts this file's least recently used blocks; if none can go it writes anyway (a reader waits for it, and
-    /// refusing would make the task reopen at once and spin): the excess is a few blocks near the reader.
+    /// first evicts this file's least recently used blocks, never those around the reader nor the first block and last
+    /// two (opening needs them, and a prefetch evicting its own tail would fetch it again and again); if none can go it
+    /// writes anyway (a reader waits for it, and refusing would make the task reopen at once and spin): the excess is a
+    /// few blocks near the reader or at the file's ends.
     fn claim(&self, f: &Arc<File>, b: usize, main: Option<u64>, size: u64) -> Option<Writing> {
         let mut st = f.st();
         if let Some(id) = main {
@@ -1526,11 +1597,13 @@ impl Stream {
         let len = block_len(size, b);
         let cap = self.cap.load(Ordering::Relaxed);
         while self.total.load(Ordering::Relaxed) + len > cap {
-            // never evict around the read position
+            // never around the read position, nor the head and tail
             let rb = st.read_block();
-            let keep = rb.saturating_sub(2)..=rb + AHEAD as usize;
-            let Some(victim) = (0..st.done.len())
-                .filter(|&k| st.done[k] && !keep.contains(&k))
+            let n = st.done.len();
+            let keep =
+                |k: usize| (rb.saturating_sub(2)..=rb + AHEAD).contains(&k) || k == 0 || k + 2 >= n;
+            let Some(victim) = (0..n)
+                .filter(|&k| st.done[k] && !keep(k))
                 .min_by_key(|&k| st.touched[k])
             else {
                 break;
@@ -1622,6 +1695,9 @@ impl File {
         st.fail_reported |= report.is_some();
         if relay.is_some() {
             *lock(&self.relay) = relay;
+        }
+        if matches!(e, Fail::Status(_)) {
+            self.refusals.fetch_add(1, Ordering::Relaxed);
         }
         let now = Instant::now();
         st.retry_at = Some(now + back);
@@ -2174,10 +2250,7 @@ mod tests {
             let st = f.st();
             (0..st.done.len()).filter(|&b| st.done[b]).collect()
         };
-        let want: Vec<usize> = (0..=AHEAD as usize)
-            .chain([20])
-            .chain(30..=30 + AHEAD as usize)
-            .collect();
+        let want: Vec<usize> = (0..=AHEAD).chain([20]).chain(30..=30 + AHEAD).collect();
         assert_eq!(done, want);
         // Seeking back behind the main task starts a new one there instead of waiting for it
         let at = 25 * BLOCK;
@@ -2432,7 +2505,7 @@ mod tests {
         let _ = get(&a, Some("bytes=0-9"), false).await;
         let f = lock(&s.files).get("srv_10_a").unwrap().clone();
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let n = f.st().done.iter().filter(|d| **d).count() as u64;
+        let n = f.st().done.iter().filter(|d| **d).count();
         assert!(n <= AHEAD + 2, "still writing past the cap: {n} blocks");
         drop(f);
         let _ = std::fs::remove_dir_all(dir);
@@ -2452,7 +2525,7 @@ mod tests {
             (0..st.done.len()).filter(|&b| st.done[b]).collect()
         };
         assert!(
-            until(|| done(&f).len() == AHEAD as usize + 1, 5).await,
+            until(|| done(&f).len() == AHEAD + 1, 5).await,
             "{:?}",
             done(&f)
         );
@@ -2473,7 +2546,7 @@ mod tests {
         .await;
         // Reading cached blocks wakes nobody: the parked task re-checks once a second
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(done(&f).len(), AHEAD as usize + 1);
+        assert_eq!(done(&f).len(), AHEAD + 1);
         let _ = get(
             &url,
             Some(&format!("bytes={}-{}", 10 * BLOCK, 10 * BLOCK + 9)),
@@ -2578,7 +2651,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Over the cap, a claim evicts this file's blocks away from the reader.
+    /// Over the cap, a claim evicts this file's blocks away from the reader, keeping the first block and the last two.
     #[tokio::test(flavor = "multi_thread")]
     async fn capacity_evicts_blocks_away_from_reader() {
         let u = upstream((40 * BLOCK) as usize).await;
@@ -2594,19 +2667,22 @@ mod tests {
         };
         let _ = get(&url, Some("bytes=0-9"), false).await;
         // Everything near the reader is kept, so the window ahead is written over the cap
-        assert!(
-            until(|| done().len() == AHEAD as usize + 1, 5).await,
-            "{:?}",
-            done()
-        );
+        assert!(until(|| done().len() == AHEAD + 1, 5).await, "{:?}", done());
         let at = 30 * BLOCK;
         let _ = get(&url, Some(&format!("bytes={at}-{}", at + 9)), false).await;
-        assert!(
-            until(|| done() == (30..40).collect::<Vec<_>>(), 10).await,
-            "{:?}",
-            done()
-        );
-        assert_eq!(s.total.load(Ordering::Relaxed), 10 * BLOCK);
+        // The rest goes, but not the first block (opening needs it; the last two are in the reader's window here)
+        let want: Vec<_> = [0].into_iter().chain(30..40).collect();
+        assert!(until(|| done() == want, 10).await, "{:?}", done());
+        assert_eq!(s.total.load(Ordering::Relaxed), 11 * BLOCK);
+        // Back to the middle: 30..38 go, the last two stay (only the head and tail, not the whole second half)
+        let at = 10 * BLOCK;
+        let _ = get(&url, Some(&format!("bytes={at}-{}", at + 9)), false).await;
+        let want: Vec<_> = [0]
+            .into_iter()
+            .chain(10..=10 + AHEAD)
+            .chain([38, 39])
+            .collect();
+        assert!(until(|| done() == want, 10).await, "{:?}", done());
         drop(f);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2668,7 +2744,7 @@ mod tests {
         };
         assert!(ensure(0, Role::Main).is_empty());
         // Within MAIN_NEAR blocks past the main task's write point: wait for it, nothing new
-        assert!(ensure(MAIN_NEAR as usize, Role::Main).is_empty());
+        assert!(ensure(MAIN_NEAR, Role::Main).is_empty());
         assert!(slots().is_empty(), "{:?}", slots());
         // Young main task: the far read gets blocks 40–41 on the side, the main task stays at 0
         assert!(ensure(40, Role::Main).is_empty());
@@ -2752,6 +2828,23 @@ mod tests {
             "where the reply came from"
         );
         assert!(relay.takes_reports());
+        // First-frame and stall reports about the file go to that relay
+        s.set_reporting(true);
+        s.report_start("srv_41_a", "123", 2400, 0);
+        let stall = report::Stall {
+            item: "123",
+            ms: 6200,
+            pos: 0,
+            seek: false,
+            kbps: None,
+            seeked: false,
+            paused: false,
+            gave_up: false,
+        };
+        s.report_stall("srv_41_a", &stall);
+        s.report_stall("unknown", &stall);
+        s.flush_reports(Duration::from_secs(5)).await;
+        assert_eq!(reqs(&u, "/__piano/report").len(), 2);
         // A failure names its own request, not the file's earlier one.
         let bad = s.video("srv_42_a", &format!("{}/always502", u.base), &auth(&u));
         let _ = tokio::time::timeout(Duration::from_secs(2), get(&bad, Some("bytes=0-99"), false))
@@ -2878,11 +2971,280 @@ mod tests {
         assert!(until(|| done() == [0, 8, 9], 5).await, "{:?}", done());
         assert!(until(|| !f.st().busy(), 5).await);
         assert_eq!(done(), [0, 8, 9]);
+        // The prefetch loop ends too (it holds the only subscription)
+        assert!(until(|| f.changed.receiver_count() == 0, 3).await);
         assert_eq!(reqs(&u, "/f").len(), 2, "{:?}", reqs(&u, "/f"));
         // Prefetching again finds everything cached
         s.prefetch("srv_19_a");
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(reqs(&u, "/f").len(), 2, "{:?}", reqs(&u, "/f"));
+        drop(f);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A prefetch retries transient failures (a flaky relay) until the first block and the last two are in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetch_retries_transient_failures() {
+        let u = upstream((10 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-flaky");
+        let s = Stream::start(&dir, true).unwrap();
+        // The first two requests get 502
+        let _ = s.video("srv_43_a", &format!("{}/flaky", u.base), &auth(&u));
+        s.prefetch("srv_43_a");
+        let f = lock(&s.files).get("srv_43_a").unwrap().clone();
+        let done = || -> Vec<usize> {
+            let st = f.st();
+            (0..st.done.len()).filter(|&b| st.done[b]).collect()
+        };
+        assert!(until(|| done() == [0, 8, 9], 10).await, "{:?}", done());
+        assert_eq!(reqs(&u, "/flaky").len(), 4, "two 502s, then head and tail");
+        drop(f);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A prefetch asks each range from its first missing block: a cached block before it must not hide the rest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetch_skips_cached_part_of_tail() {
+        let u = upstream((10 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-part");
+        let s = Stream::start(&dir, true).unwrap();
+        let _ = s.video("srv_46_a", &format!("{}/f", u.base), &auth(&u));
+        let f = lock(&s.files).get("srv_46_a").unwrap().clone();
+        {
+            // Size known, block 8 cached, block 9 evicted (only `done` counts here)
+            let mut st = f.st();
+            st.size = Some(10 * BLOCK);
+            st.done = vec![false; 10];
+            st.touched = vec![0; 10];
+            st.done[8] = true;
+        }
+        s.prefetch("srv_46_a");
+        let done = || -> Vec<usize> {
+            let st = f.st();
+            (0..st.done.len()).filter(|&b| st.done[b]).collect()
+        };
+        assert!(until(|| done() == [0, 8, 9], 5).await, "{:?}", done());
+        let r: Vec<_> = reqs(&u, "/f").into_iter().map(|r| r.1).collect();
+        let tail = format!("bytes={}-", 9 * BLOCK);
+        assert!(r.iter().any(|r| r.starts_with(&tail)), "{r:?}");
+        drop(f);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A block still missing with nobody fetching it is asked again, whatever ended the earlier download: the head
+    /// finished before the loop saw the size, a success cleared another range's failure, or a download stopped early
+    /// at a block someone else was writing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetch_picks_up_missing_blocks() {
+        let u = upstream((10 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-missing");
+        let s = Stream::start(&dir, true).unwrap();
+        // The first request never sends a body: the head stays under way with the size unknown
+        let _ = s.video("srv_47_a", &format!("{}/stall", u.base), &auth(&u));
+        s.prefetch("srv_47_a");
+        let f = lock(&s.files).get("srv_47_a").unwrap().clone();
+        assert!(until(|| f.st().previews.len() == 1, 5).await);
+        let head = {
+            // The head is in and its task gone before the loop looks again; no failure on record
+            let mut st = f.st();
+            st.size = Some(10 * BLOCK);
+            st.done = vec![false; 10];
+            st.touched = vec![0; 10];
+            st.done[0] = true;
+            st.previews.drain(..).map(|p| p.t).collect::<Vec<_>>()
+        };
+        abort_all(head);
+        let tail = format!("bytes={}-", 8 * BLOCK);
+        assert!(
+            until(
+                || reqs(&u, "/stall").iter().any(|r| r.1.starts_with(&tail)),
+                3
+            )
+            .await,
+            "{:?}",
+            reqs(&u, "/stall")
+        );
+        assert!(until(|| f.st().done[8] && f.st().done[9], 5).await);
+        drop(f);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A refusal stops the prefetch even when a success on another range clears the file's failure before the loop
+    /// looks again (that success also lifts the hold-off, so the refused range would be asked again at once).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetch_stops_on_refusal_cleared_by_success() {
+        let u = upstream((10 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-cleared-403");
+        let s = Stream::start(&dir, true).unwrap();
+        // About 1.3 MB/s: a block takes 3 s
+        let _ = s.video("srv_49_a", &format!("{}/pf-slow", u.base), &auth(&u));
+        s.prefetch("srv_49_a");
+        let f = lock(&s.files).get("srv_49_a").unwrap().clone();
+        assert!(
+            until(|| f.st().previews.len() == 2, 5).await,
+            "head and tail under way"
+        );
+        // A refusal, then at once a success on another range (the main player, say): the loop wakes to a file with
+        // no failure on record
+        f.failed(None, Fail::Status(403), None);
+        f.learn(&s, 10 * BLOCK);
+        let tasks = f.st().previews.drain(..).map(|p| p.t).collect::<Vec<_>>();
+        abort_all(tasks);
+        f.bump();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(reqs(&u, "/pf-slow").len(), 2, "{:?}", reqs(&u, "/pf-slow"));
+        drop(f);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// At the cap the prefetch's tail does not evict its own blocks (and get fetched again until [`OPEN_LIMIT`]).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetch_at_cap_keeps_head_and_tail() {
+        let u = upstream((40 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-cap");
+        let s = Stream::start(&dir, true).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await; // startup computes the cap from the disk; let it finish first
+        // Under the head and tail: each of their blocks past the first goes over it
+        s.cap.store(BLOCK, Ordering::Relaxed);
+        let _ = s.video("srv_50_a", &format!("{}/f", u.base), &auth(&u));
+        s.prefetch("srv_50_a");
+        let f = lock(&s.files).get("srv_50_a").unwrap().clone();
+        let done = || -> Vec<usize> {
+            let st = f.st();
+            (0..st.done.len()).filter(|&b| st.done[b]).collect()
+        };
+        assert!(until(|| done() == [0, 38, 39], 5).await, "{:?}", done());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(done(), [0, 38, 39]);
+        assert_eq!(reqs(&u, "/f").len(), 2, "{:?}", reqs(&u, "/f"));
+        // A startup recount finishing late would have reset the cap, and the checks above would pass with no eviction
+        assert_eq!(
+            s.cap.load(Ordering::Relaxed),
+            BLOCK,
+            "startup recount overwrote the cap"
+        );
+        drop(f);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Thumbnail previews keep their slots: a prefetch waits for a free one instead of cancelling them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetch_leaves_thumbnails_alone() {
+        let u = upstream((10 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-thumbs");
+        let s = Stream::start(&dir, true).unwrap();
+        // About 1.3 MB/s: a block takes 3 s
+        let url = s.video("srv_51_a", &format!("{}/pf-slow", u.base), &auth(&u));
+        for b in [3, 5] {
+            let url = url.clone();
+            let at = b * BLOCK;
+            tokio::spawn(
+                async move { get(&url, Some(&format!("bytes={at}-{}", at + 9)), true).await },
+            );
+        }
+        let f = lock(&s.files).get("srv_51_a").unwrap().clone();
+        assert!(until(|| f.st().previews.len() == 2, 5).await);
+        s.prefetch("srv_51_a");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut held: Vec<_> = f.st().previews.iter().map(|p| *p.blocks.start()).collect();
+        held.sort_unstable();
+        assert_eq!(held, [3, 5]);
+        // Once the thumbnails are in, the prefetch takes its turn
+        assert!(
+            until(|| [0, 8, 9].iter().all(|&b| f.st().done[b]), 15).await,
+            "{:?}",
+            f.st().done
+        );
+        drop(f);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A refusal from before the prefetch (an expired token, since renewed) does not stop it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetch_ignores_old_refusal() {
+        let u = upstream((10 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-old-403");
+        let s = Stream::start(&dir, true).unwrap();
+        let _ = s.video("srv_48_a", &format!("{}/f", u.base), &auth(&u));
+        let f = lock(&s.files).get("srv_48_a").unwrap().clone();
+        f.failed(None, Fail::Status(403), None);
+        s.prefetch("srv_48_a");
+        let done = || -> Vec<usize> {
+            let st = f.st();
+            (0..st.done.len()).filter(|&b| st.done[b]).collect()
+        };
+        // After the refusal's 3 s hold-off
+        assert!(until(|| done() == [0, 8, 9], 8).await, "{:?}", done());
+        drop(f);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A prefetch stopped by `idle` (the playback ended) does not start its downloads again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_stops_prefetch() {
+        let u = upstream((10 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-idle");
+        let s = Stream::start(&dir, true).unwrap();
+        let p = s.begin();
+        // About 1.3 MB/s: a block takes 3 s
+        let _ = s.video("srv_44_a", &format!("{}/pf-slow", u.base), &auth(&u));
+        s.prefetch("srv_44_a");
+        let f = lock(&s.files).get("srv_44_a").unwrap().clone();
+        // Both tasks registered and their requests at the upstream (an abort before connecting would send none)
+        assert!(
+            until(
+                || f.st().previews.len() == 2 && reqs(&u, "/pf-slow").len() == 2,
+                5
+            )
+            .await,
+            "head and tail under way"
+        );
+        s.idle(p, &["srv_44_a".to_owned()]);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!f.st().busy());
+        assert_eq!(reqs(&u, "/pf-slow").len(), 2, "{:?}", reqs(&u, "/pf-slow"));
+        // Stopped before the size is known: the first request never sends a body
+        let _ = s.video("srv_45_a", &format!("{}/stall", u.base), &auth(&u));
+        s.prefetch("srv_45_a");
+        let g = lock(&s.files).get("srv_45_a").unwrap().clone();
+        assert!(until(|| reqs(&u, "/stall").len() == 1, 5).await);
+        s.idle(p, &["srv_45_a".to_owned()]);
+        // Past the 3 s hedge and a retry's hold-off
+        tokio::time::sleep(Duration::from_millis(4000)).await;
+        assert!(!g.st().busy());
+        assert_eq!(reqs(&u, "/stall").len(), 1, "{:?}", reqs(&u, "/stall"));
+        // Stopped while holding off after a failure: the hold-off ending does not start it again
+        let _ = s.video("srv_49_a", &format!("{}/flaky", u.base), &auth(&u));
+        s.prefetch("srv_49_a");
+        let h = lock(&s.files).get("srv_49_a").unwrap().clone();
+        assert!(until(|| h.st().fail.is_some(), 5).await);
+        s.idle(p, &["srv_49_a".to_owned()]);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(reqs(&u, "/flaky").len(), 1, "{:?}", reqs(&u, "/flaky"));
+        drop((f, g, h));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An idle from a playback a newer one has replaced (its mpv quit late) leaves the newer one's prefetch running.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn late_idle_keeps_newer_prefetch() {
+        let u = upstream((10 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-late-idle");
+        let s = Stream::start(&dir, true).unwrap();
+        let old = s.begin();
+        let new = s.begin();
+        let _ = s.video("srv_52_a", &format!("{}/f", u.base), &auth(&u));
+        s.prefetch("srv_52_a");
+        s.idle(old, &["srv_52_a".to_owned()]);
+        let f = lock(&s.files).get("srv_52_a").unwrap().clone();
+        let done = || -> Vec<usize> {
+            let st = f.st();
+            (0..st.done.len()).filter(|&b| st.done[b]).collect()
+        };
+        assert!(until(|| done() == [0, 8, 9], 5).await, "{:?}", done());
+        // The newer playback's own idle still stops the file
+        s.idle(new, &["srv_52_a".to_owned()]);
+        assert_eq!(f.stops.load(Ordering::Relaxed), 1);
         drop(f);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2974,7 +3336,7 @@ mod tests {
         );
         let first = dir.join("video/srv_14_a/0");
         assert!(until(|| first.exists(), 10).await);
-        s.idle(&["srv_14_a".into()]);
+        s.idle(s.begin(), &["srv_14_a".into()]);
         assert!(
             until(|| u.active.load(Ordering::SeqCst) == 0, 3).await,
             "still downloading after playback ended"
@@ -3203,6 +3565,17 @@ mod tests {
         assert_eq!(
             all.iter().map(Fail::transient).collect::<Vec<_>>(),
             [false, true, true, true, true]
+        );
+        // Playback reports carry these reasons (ASCII, no local wording)
+        assert_eq!(
+            all.iter().map(Fail::why).collect::<Vec<_>>(),
+            [
+                "HTTP 404",
+                "HTTP 503",
+                "network error",
+                "connect error",
+                "no data in 30 s"
+            ]
         );
         assert!(!f.st().busy());
         let _ = std::fs::remove_dir_all(dir);

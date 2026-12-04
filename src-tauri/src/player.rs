@@ -31,6 +31,11 @@ const TICKS_PER_SEC: f64 = 10_000_000.0;
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 /// How often the upstream download speed goes to the OSC top bar ([`SPEED_MSG`]).
 const SPEED_EVERY: Duration = Duration::from_secs(1);
+/// How long an OSD note stays: long enough to read a line of error text.
+const OSD_MS: u32 = 5000;
+/// A failed preload is tried again after this long: PlaybackInfo is a POST, which `status::send` does not retry on a
+/// 5xx or a timeout, and an episode missing from mpv's playlist ends playback (`--idle=once`) at the end of this one.
+const PRELOAD_RETRY: Duration = Duration::from_secs(30);
 /// Sent by mpv's previous / next buttons and keys (see mpv/input.conf, mpv/script-opts/modernz.conf).
 const NEXT_MSG: &str = "embymini-next";
 const PREV_MSG: &str = "embymini-prev";
@@ -163,7 +168,8 @@ pub enum Event {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Track {
-    /// The server gave none: mpv picks by slang / alang.
+    /// Left to mpv (slang / alang): the server gave none, or its index maps to no track mpv will have (external
+    /// audio, an unknown Index).
     Auto,
     Off,
     /// mpv's track id (1-based).
@@ -258,8 +264,8 @@ fn lang_key(s: &str) -> String {
     .to_owned()
 }
 
-/// The new episode's track most like the preference: same language required, then title, then embedded /
-/// external. None when nothing matches (the server default applies).
+/// The new episode's track most like the preference: same language required, then title, then the very same
+/// language code, then embedded / external. None when nothing matches (the server default applies).
 fn match_pref(streams: &[MediaStream], kind: &str, pref: &Pref) -> Option<Track> {
     let Pref::Pick {
         lang,
@@ -417,8 +423,9 @@ struct Entry {
     ready: Option<Ready>,
     /// Already loadfile'd into mpv's playlist.
     loaded: bool,
-    /// Preparing it failed (not retried on every progress update; switching to it by hand retries).
-    failed: bool,
+    /// When preparing it last failed: retried after [`PRELOAD_RETRY`], not on every progress update; switching to
+    /// it by hand retries at once.
+    failed: Option<Instant>,
     entry_id: Option<i64>,
     started: bool,
     stopped: bool,
@@ -433,7 +440,7 @@ impl Entry {
             start: 0.0,
             ready: None,
             loaded: false,
-            failed: false,
+            failed: None,
             entry_id: None,
             started: false,
             stopped: false,
@@ -967,7 +974,7 @@ impl State {
     }
 
     async fn osd(&mut self, text: &str) {
-        self.send(json!(["show-text", text, 5000])).await;
+        self.send(json!(["show-text", text, OSD_MS])).await;
     }
 
     fn index_of(&self, entry_id: Option<i64>) -> Option<usize> {
@@ -1016,6 +1023,17 @@ impl State {
         self.queue[i].preparing = false;
         let id = self.queue[i].item.id.clone();
         match (after, r) {
+            // The user asked for this very episode while its preload was on the way: switch now rather than wait
+            // for the switch's own fetch (its result is then dropped, `want` being cleared)
+            (After::Append, Ok(r)) if self.want == Some(i) => {
+                self.want = None;
+                self.queue[i].ready = Some(r);
+                self.play_now(i).await;
+            }
+            // The switch's own fetch decides; no "next episode failed" note while the user waits for it
+            (After::Append, Err(err)) if self.want == Some(i) => {
+                log::warn!("下一集 {id} 预加载失败，等切集的请求：{err}");
+            }
             (After::Append, Ok(r)) => {
                 // A switch replaces the whole playlist: appending after the user left the previous episode would land
                 // it in the wrong place
@@ -1038,8 +1056,10 @@ impl State {
             }
             (After::Append, Err(err)) => {
                 log::warn!("下一集 {id} 准备失败：{err}");
-                self.queue[i].failed = true; // no retry on every progress update; a manual switch tries again
-                self.osd(&format!("下一集加载失败：{err}")).await;
+                // Shown once; the retries after PRELOAD_RETRY stay quiet
+                if self.queue[i].failed.replace(Instant::now()).is_none() {
+                    self.osd(&format!("下一集加载失败：{err}")).await;
+                }
             }
             (After::Play, _) if self.want != Some(i) => {
                 log::info!("{id} 准备好时用户已改选别的集，忽略");
@@ -1182,18 +1202,7 @@ impl State {
             (Some("time-pos"), d) => {
                 if let Some(p) = d.as_f64() {
                     self.pos = p;
-                    if let Some(i) = self.cur {
-                        let next = i + 1;
-                        let due = self.dur > 0.0 && p / self.dur * 100.0 >= self.preload;
-                        if due
-                            && self
-                                .queue
-                                .get(next)
-                                .is_some_and(|e| !e.loaded && !e.failed && !e.preparing)
-                        {
-                            self.prepare_later(next, After::Append);
-                        }
-                    }
+                    self.maybe_preload();
                 }
             }
             (Some("duration"), d) => self.dur = d.as_f64().unwrap_or(0.0),
@@ -1223,6 +1232,22 @@ impl State {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Prepares the next episode once playback passes the preload point, unless it is already in mpv's playlist, being
+    /// fetched, failed less than [`PRELOAD_RETRY`] ago, or a switch is pending (the preload would be dropped and
+    /// fetched again on every progress update).
+    fn maybe_preload(&mut self) {
+        let Some(next) = self.cur.map(|i| i + 1) else {
+            return;
+        };
+        let due = self.dur > 0.0 && self.pos / self.dur * 100.0 >= self.preload;
+        let idle = self.queue.get(next).is_some_and(|e| {
+            !e.loaded && !e.preparing && e.failed.is_none_or(|t| t.elapsed() >= PRELOAD_RETRY)
+        });
+        if due && idle && self.want.is_none() {
+            self.prepare_later(next, After::Append);
         }
     }
 
@@ -1314,16 +1339,12 @@ impl State {
 
     /// The current file's upstream bytes through the cache proxy (None without the proxy).
     fn cur_up(&self) -> Option<u64> {
-        let s = self.stream.as_ref()?;
-        let r = self.queue.get(self.cur?)?.ready.as_ref()?;
-        Some(s.file_up_bytes(&r.name))
+        self.cur_file().map(|(s, name, _)| s.file_up_bytes(name))
     }
 
     /// The relay request of the current file's latest open or failure (None without the proxy or a relay).
     fn cur_relay(&self) -> Option<crate::status::Relayed> {
-        let s = self.stream.as_ref()?;
-        let r = self.queue.get(self.cur?)?.ready.as_ref()?;
-        s.file_relay(&r.name)
+        self.cur_file().and_then(|(s, name, _)| s.file_relay(name))
     }
 
     fn tracking(&self) -> bool {
@@ -1375,7 +1396,7 @@ impl State {
             e.loaded = false;
         }
         let e = &mut self.queue[i];
-        (e.start, e.failed, e.started, e.stopped) = (0.0, false, false, false);
+        (e.start, e.failed, e.started, e.stopped) = (0.0, None, false, false);
         self.load(i, "replace").await;
     }
 
@@ -2337,7 +2358,7 @@ mod tests {
         st.cur = Some(0);
         st.on_prepared(1, After::Append, Err(Error::Other("502".into())))
             .await;
-        assert!(st.queue[1].failed && !st.queue[1].loaded);
+        assert!(st.queue[1].failed.is_some() && !st.queue[1].loaded);
         assert!(loadfiles(st, mpv).await.is_empty());
 
         // Already in the playlist, or a switch is pending: not appended
@@ -2865,26 +2886,120 @@ mod tests {
     }
 
     /// Preload: the next episode is prepared once playback passes the preload point (80% here), not before, not
-    /// without a duration, not when it is already in the playlist or failed before.
+    /// without a duration, not when it is already in the playlist, being fetched, failed within PRELOAD_RETRY, or a
+    /// switch is pending.
     #[tokio::test]
     async fn progress_triggers_preload() {
+        let long_ago = Instant::now().checked_sub(PRELOAD_RETRY).unwrap();
         for (dur, pos, setup, want) in [
             (100.0, 79.0, "", false),
             (100.0, 80.0, "", true),
             (0.0, 50.0, "", false),
             (100.0, 90.0, "loaded", false),
             (100.0, 90.0, "failed", false),
+            (100.0, 90.0, "failed long ago", true),
+            (100.0, 90.0, "switching", false),
         ] {
-            let (mut st, _mpv, _ev) = offline_state(2);
+            let (mut st, _mpv, _ev) = offline_state(3);
             st.cur = Some(0);
             st.queue[1].loaded = setup == "loaded";
-            st.queue[1].failed = setup == "failed";
+            st.queue[1].failed = match setup {
+                "failed" => Some(Instant::now()),
+                "failed long ago" => Some(long_ago),
+                _ => None,
+            };
+            st.want = (setup == "switching").then_some(2);
             st.on_message(prop("duration", json!(dur))).await;
             st.on_message(prop("time-pos", json!(pos))).await;
             assert_eq!(st.pos, pos);
             assert_eq!(st.queue[1].preparing, want, "{dur} {pos} {setup}");
             assert!(!st.queue[0].preparing);
         }
+    }
+
+    /// A switch pending holds back the preload: its result would be dropped and fetched again on every progress
+    /// update. A preload arriving for the very episode the user is waiting for switches at once, the switch's own
+    /// result is then dropped; one that fails meanwhile shows no "next episode failed" note.
+    #[tokio::test]
+    async fn pending_switch_and_preload_share_the_fetch() {
+        let next = json!({ "event": "client-message", "args": [NEXT_MSG] });
+        // Waiting for episode 2 (the episode menu): passing the preload point does not fetch episode 1
+        let (mut st, _mpv, _ev) = offline_state(3);
+        st.cur = Some(0);
+        st.want = Some(2);
+        st.on_message(prop("duration", json!(100.0))).await;
+        st.on_message(prop("time-pos", json!(90.0))).await;
+        assert!(!st.queue[1].preparing);
+
+        // Next pressed while episode 1's preload is on the way
+        let (mut st, mpv, _ev) = offline_state(3);
+        st.cur = Some(0);
+        st.on_message(prop("duration", json!(100.0))).await;
+        st.on_message(prop("time-pos", json!(90.0))).await;
+        assert!(st.queue[1].preparing);
+        st.on_message(next.clone()).await;
+        assert_eq!(st.want, Some(1));
+        st.on_prepared(1, After::Append, Ok(ready_for("e1"))).await;
+        assert_eq!(st.want, None);
+        st.on_message(prop("time-pos", json!(91.0))).await;
+        assert!(!st.queue[1].preparing, "fetched again");
+        let mut late = ready_for("e1");
+        late.url = "https://h.example/late".into();
+        st.on_prepared(1, After::Play, Ok(late)).await;
+        assert_eq!(
+            loadfiles(st, mpv).await,
+            [("https://h.example/e1".into(), "replace".into())]
+        );
+
+        // The preload fails while the switch is pending: the switch's own fetch decides, quietly
+        let (mut st, mpv, _ev) = offline_state(3);
+        st.cur = Some(0);
+        st.on_message(next).await;
+        st.on_prepared(1, After::Append, Err(Error::Other("502".into())))
+            .await;
+        assert_eq!((st.want, st.queue[1].failed), (Some(1), None));
+        st.on_prepared(1, After::Play, Ok(ready_for("e1"))).await;
+        let notes: Vec<Value> = commands(st, mpv)
+            .await
+            .into_iter()
+            .filter(|c| c[0] == "show-text" || c[0] == "loadfile")
+            .map(|c| c[1].clone())
+            .collect();
+        assert_eq!(notes, [json!("正在打开："), json!("https://h.example/e1")]);
+    }
+
+    /// A failed preload is retried once PRELOAD_RETRY has passed (else a single 5xx ends playback at the end of this
+    /// episode), with the OSD note only the first time; the retry that works appends as usual.
+    #[tokio::test]
+    async fn failed_preload_is_retried_later() {
+        let (mut st, mpv, mut ev) = offline_state(2);
+        st.cur = Some(0);
+        st.on_message(prop("duration", json!(100.0))).await;
+        for _ in 0..2 {
+            st.on_message(prop("time-pos", json!(90.0))).await;
+            assert!(st.queue[1].preparing);
+            st.on_prepared(1, After::Append, Err(Error::Other("502".into())))
+                .await;
+            st.on_message(prop("time-pos", json!(91.0))).await;
+            assert!(!st.queue[1].preparing, "retried at once");
+            // As if PRELOAD_RETRY had passed (just short of it is checked by progress_triggers_preload)
+            let t = st.queue[1].failed.unwrap();
+            st.queue[1].failed = t.checked_sub(PRELOAD_RETRY);
+        }
+        st.on_message(prop("time-pos", json!(92.0))).await;
+        assert!(st.queue[1].preparing);
+        st.on_prepared(1, After::Append, Ok(ready_for("e1"))).await;
+        assert!(matches!(ev.try_recv(), Ok(Event::Preloaded { .. })));
+        let got: Vec<Value> = commands(st, mpv)
+            .await
+            .into_iter()
+            .filter(|c| c[0] == "show-text" || c[0] == "loadfile")
+            .map(|c| c[1].clone())
+            .collect();
+        assert_eq!(
+            got,
+            [json!("下一集加载失败：502"), json!("https://h.example/e1")]
+        );
     }
 
     /// A wait for the cache counts only after playback began (not the startup load, including a resume seek);

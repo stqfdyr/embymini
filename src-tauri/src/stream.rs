@@ -884,8 +884,10 @@ impl Stream {
         tauri::async_runtime::spawn(async move {
             let mut rx = f.changed.subscribe();
             let t0 = Instant::now();
-            // When this prefetch last started a download: one that ended with neither data nor a failure was stopped
+            // When this prefetch last started a download
             let mut started: Option<Instant> = None;
+            // The last scheduling knew the size (so it asked for the tail too)
+            let mut sized = false;
             loop {
                 let abort = {
                     let mut st = f.st();
@@ -908,19 +910,26 @@ impl Stream {
                     {
                         return;
                     }
-                    let fetching = |st: &St| missing.iter().any(|&b| st.has(b) || st.previewing(b));
-                    let failed_since = |t| st.fail.as_ref().is_some_and(|(_, at)| *at >= t);
-                    if !fetching(&st) && started.is_some_and(|t| !failed_since(t)) {
+                    // Schedule at first, once the size is known, or after a failure since the last start. A download
+                    // that ended otherwise was stopped (idle), and its blocks may read as being written a moment longer.
+                    let retry =
+                        started.is_none_or(|t| st.fail.as_ref().is_some_and(|(_, at)| *at >= t));
+                    let grew = !sized && st.size.is_some();
+                    let fetching = missing.iter().any(|&b| st.has(b) || st.previewing(b));
+                    if !retry && !fetching {
                         return;
                     }
-                    let mark = me.ids.load(Ordering::Relaxed);
                     let mut abort = Vec::new();
-                    for (lo, hi) in want {
-                        abort.extend(me.ensure(&f, &mut st, lo, hi, Role::Preview));
-                    }
-                    // Only this loop adds tasks to this file under `st` here, so a newer id is one it just started
-                    if st.previews.iter().any(|p| p.t.id >= mark) {
-                        started = Some(Instant::now());
+                    if retry || grew {
+                        sized = st.size.is_some();
+                        let mark = me.ids.load(Ordering::Relaxed);
+                        for (lo, hi) in want {
+                            abort.extend(me.ensure(&f, &mut st, lo, hi, Role::Preview));
+                        }
+                        // Only this loop adds tasks to this file under `st` here, so a newer id is one it just started
+                        if st.previews.iter().any(|p| p.t.id >= mark) {
+                            started = Some(Instant::now());
+                        }
                     }
                     abort
                 };

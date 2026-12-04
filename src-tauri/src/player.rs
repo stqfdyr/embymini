@@ -207,6 +207,14 @@ fn mpv_track(streams: &[MediaStream], kind: &str, default: Option<i32>) -> Track
         .map_or(Track::Auto, |p| Track::Id(internal.len() + p + 1))
 }
 
+/// The mpv track in a `current-tracks/*` announcement (`Auto` when it has no id).
+fn track_id(v: &Value) -> Track {
+    v["id"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(Track::Auto, Track::Id)
+}
+
 /// The track title mpv shows: the title passed to `sub-add` for external subtitles, the container's name otherwise.
 fn stream_title(s: &MediaStream) -> Option<&str> {
     if s.is_external {
@@ -839,6 +847,10 @@ struct State {
     applied: Option<usize>,
     pref_audio: Option<Pref>,
     pref_sub: Option<Pref>,
+    /// This episode's track per kind when the preference found no match and the server default applied: mpv
+    /// settling on it is not the user's choice and must not replace the preference (see [`State::user_pick`]).
+    fell_back_audio: Option<Track>,
+    fell_back_sub: Option<Track>,
     rid: u64,
     /// loadfile request_id → queue index, matched to the reply's playlist_entry_id.
     pending: HashMap<u64, usize>,
@@ -905,6 +917,8 @@ impl State {
             applied: None,
             pref_audio: None,
             pref_sub: None,
+            fell_back_audio: None,
+            fell_back_sub: None,
             rid: 0,
             pending: HashMap::new(),
             reports,
@@ -1209,13 +1223,19 @@ impl State {
             (Some("volume"), d) => self.volume = d.as_f64().or(self.volume),
             // Only changes after the tracks are set; the null while switching doesn't count (subs off shows as sid=no)
             (Some("current-tracks/audio"), d) if self.tracking() && d.is_object() => {
-                self.pref_audio = Some(Pref::from_track(d));
+                if self.user_pick(false, track_id(d)) {
+                    self.pref_audio = Some(Pref::from_track(d));
+                }
             }
             (Some("current-tracks/sub"), d) if self.tracking() && d.is_object() => {
-                self.pref_sub = Some(Pref::from_track(d));
+                if self.user_pick(true, track_id(d)) {
+                    self.pref_sub = Some(Pref::from_track(d));
+                }
             }
             (Some("sid"), d) if self.tracking() && (d.as_bool() == Some(false) || d == "no") => {
-                self.pref_sub = Some(Pref::Off);
+                if self.user_pick(true, Track::Off) {
+                    self.pref_sub = Some(Pref::Off);
+                }
             }
             (Some("pause"), d) => {
                 if let Some(p) = d.as_bool().filter(|p| *p != self.paused) {
@@ -1347,6 +1367,27 @@ impl State {
         self.cur_file().and_then(|(s, name, _)| s.file_relay(name))
     }
 
+    /// Whether a track announcement this episode is the user's choice. Not while the episode fell back to the server
+    /// default: mpv's own pick before the first frame (mpv 0.40 announces it right after file-loaded) and the track we
+    /// set, whenever it lands (a slow `sub-add` delays it), are the fallback settling in. Anything else is the
+    /// user's and ends the hold.
+    fn user_pick(&mut self, sub: bool, t: Track) -> bool {
+        let restarted = self.restarted;
+        let held = if sub {
+            &mut self.fell_back_sub
+        } else {
+            &mut self.fell_back_audio
+        };
+        match *held {
+            None => true,
+            Some(f) if !restarted || f == t => false,
+            Some(_) => {
+                *held = None;
+                true
+            }
+        }
+    }
+
     fn tracking(&self) -> bool {
         self.cur.is_some() && self.applied == self.cur
     }
@@ -1406,13 +1447,16 @@ impl State {
         let Some(r) = &self.queue[i].ready else {
             return;
         };
-        let pick = |pref: &Option<Pref>, kind, default| {
-            pref.as_ref()
-                .and_then(|p| match_pref(&r.streams, kind, p))
-                .unwrap_or(default)
+        // (track, Some(track) when a preference found no match: see fell_back_*)
+        let pick = |pref: &Option<Pref>, kind, default| match pref
+            .as_ref()
+            .map(|p| match_pref(&r.streams, kind, p))
+        {
+            Some(None) => (default, Some(default)),
+            m => (m.flatten().unwrap_or(default), None),
         };
-        let aid = pick(&self.pref_audio, "Audio", r.aid);
-        let sid = pick(&self.pref_sub, "Subtitle", r.sid);
+        let (aid, fell_back_audio) = pick(&self.pref_audio, "Audio", r.aid);
+        let (sid, fell_back_sub) = pick(&self.pref_sub, "Subtitle", r.sid);
         let auth = self.emby.stream_auth();
         let cmds: Vec<Value> = r
             .subs
@@ -1438,6 +1482,7 @@ impl State {
             self.send(c).await;
         }
         self.applied = Some(i);
+        (self.fell_back_audio, self.fell_back_sub) = (fell_back_audio, fell_back_sub);
     }
 
     /// Load failed: reports Stopped if it had started, and tells the UI why. The upstream status comes from the cache
@@ -3148,6 +3193,114 @@ mod tests {
                 json!(["set_property", "sid", 2]),
             ]
         );
+    }
+
+    /// An episode without the preferred language falls back to the server default, and mpv announcing that track
+    /// (its own pick before the first frame, the one we set whenever it lands) keeps the preference: the episode
+    /// after it has the language again and gets it. A track the user picks in the fallback episode does count.
+    #[tokio::test]
+    async fn fallback_tracks_keep_the_preference() {
+        let audio = |index, lang: &str| MediaStream {
+            index,
+            kind: "Audio".into(),
+            language: Some(lang.into()),
+            title: Some(lang.into()),
+            ..Default::default()
+        };
+        let said = |id: u64, lang: &str| {
+            prop(
+                "current-tracks/audio",
+                json!({ "id": id, "lang": lang, "title": lang }),
+            )
+        };
+        // (episodes' audio, default of the middle one, middle episode's announcements before / after the first frame)
+        let cases = [
+            (
+                vec![audio(1, "eng"), audio(2, "jpn")],
+                Track::Auto,
+                vec![said(1, "eng")],
+                vec![],
+                2,
+            ),
+            (
+                vec![audio(1, "eng"), audio(2, "jpn")],
+                Track::Id(1),
+                vec![said(2, "jpn")],
+                vec![said(1, "eng")],
+                2,
+            ),
+            (
+                vec![audio(1, "eng"), audio(2, "jpn"), audio(3, "fre")],
+                Track::Id(1),
+                vec![said(1, "eng")],
+                vec![said(1, "eng"), said(2, "fre")],
+                3,
+            ),
+            // ...and back to the fallback track: the user's choice now
+            (
+                vec![audio(1, "eng"), audio(2, "jpn"), audio(3, "fre")],
+                Track::Id(1),
+                vec![said(1, "eng")],
+                vec![said(2, "fre"), said(1, "eng")],
+                1,
+            ),
+        ];
+        for (streams, middle_default, before, after, last_aid) in cases {
+            let (mut st, mpv, _ev) = offline_state(3);
+            for (k, e) in st.queue.iter_mut().enumerate() {
+                let mut r = ready_for(&format!("e{k}"));
+                r.streams = streams.clone();
+                e.ready = Some(r);
+                e.entry_id = Some(7 + k as i64);
+            }
+            // The middle episode has no Japanese: only English, plus French in the last case
+            let middle = &mut st.queue[1].ready.as_mut().unwrap();
+            middle
+                .streams
+                .retain(|s| s.language.as_deref() != Some("jpn"));
+            for s in &mut middle.streams {
+                if s.index == 3 {
+                    s.index = 2;
+                }
+            }
+            middle.aid = middle_default;
+            let restart = json!({ "event": "playback-restart" });
+            for (k, (pre, post)) in [
+                (vec![said(1, "eng")], vec![said(2, "jpn")]),
+                (before, after),
+                (vec![], vec![]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = 7 + k as i64;
+                st.on_message(json!({ "event": "start-file", "playlist_entry_id": id }))
+                    .await;
+                st.on_message(json!({ "event": "file-loaded" })).await;
+                for v in pre {
+                    st.on_message(v).await;
+                }
+                st.on_message(restart.clone()).await;
+                for v in post {
+                    st.on_message(v).await;
+                }
+                st.on_message(
+                    json!({ "event": "end-file", "playlist_entry_id": id, "reason": "eof" }),
+                )
+                .await;
+            }
+            let set: Vec<Value> = commands(st, mpv)
+                .await
+                .into_iter()
+                .filter(|c| c[0] == "set_property")
+                .collect();
+            let mut want = Vec::new();
+            if let Track::Id(n) = middle_default {
+                want.push(json!(["set_property", "aid", n]));
+            }
+            want.push(json!(["set_property", "aid", last_aid]));
+            assert_eq!(set, want, "{middle_default:?}");
+        }
     }
 
     /// The cache keeps this episode and the next one already in mpv's playlist, nothing else; the upstream speed

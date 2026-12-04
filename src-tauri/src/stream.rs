@@ -206,6 +206,14 @@ impl St {
         self.previews.iter().any(|p| p.blocks.contains(&b))
     }
 
+    /// Preview and prefetch tasks holding one of the [`PREVIEWS`] slots (the main player's short tasks hold none).
+    fn side_tasks(&self) -> usize {
+        self.previews
+            .iter()
+            .filter(|p| p.role != Role::Main)
+            .count()
+    }
+
     fn busy(&self) -> bool {
         self.main.is_some() || !self.previews.is_empty()
     }
@@ -930,8 +938,13 @@ impl Stream {
                                 .map(|b| (b, hi))
                         })
                         .collect();
+                    // Only into a free slot: `ensure` would cancel the oldest, and thumbnails matter more than the next
+                    // episode (the next pass, woken when a task ends, takes the slot they free)
                     let mut abort = Vec::new();
                     for (lo, hi) in starts {
+                        if st.side_tasks() >= PREVIEWS {
+                            break;
+                        }
                         abort.extend(me.ensure(&f, &mut st, lo, hi, Role::Preview));
                     }
                     abort
@@ -1216,9 +1229,8 @@ impl Stream {
         };
         let mut old = Vec::new();
         // Previews only care about the latest position: when full, cancel the oldest (the main player's short tasks don't count)
-        let side = |p: &Preview| p.role != Role::Main;
-        if st.previews.iter().filter(|p| side(p)).count() >= PREVIEWS
-            && let Some(k) = st.previews.iter().position(side)
+        if st.side_tasks() >= PREVIEWS
+            && let Some(k) = st.previews.iter().position(|p| p.role != Role::Main)
         {
             old.push(st.previews.remove(k).t);
         }
@@ -1553,8 +1565,10 @@ impl Stream {
     }
 
     /// Claims block b for writing; None if it is done, being written, or this main task was replaced. Over the cap it
-    /// first evicts this file's least recently used blocks; if none can go it writes anyway (a reader waits for it, and
-    /// refusing would make the task reopen at once and spin): the excess is a few blocks near the reader.
+    /// first evicts this file's least recently used blocks, never those around the reader nor the first block and last
+    /// two (opening needs them, and a prefetch evicting its own tail would fetch it again and again); if none can go it
+    /// writes anyway (a reader waits for it, and refusing would make the task reopen at once and spin): the excess is a
+    /// few blocks near the reader or at the file's ends.
     fn claim(&self, f: &Arc<File>, b: usize, main: Option<u64>, size: u64) -> Option<Writing> {
         let mut st = f.st();
         if let Some(id) = main {
@@ -1569,11 +1583,13 @@ impl Stream {
         let len = block_len(size, b);
         let cap = self.cap.load(Ordering::Relaxed);
         while self.total.load(Ordering::Relaxed) + len > cap {
-            // never evict around the read position
+            // never around the read position, nor the head and tail
             let rb = st.read_block();
-            let keep = rb.saturating_sub(2)..=rb + AHEAD;
-            let Some(victim) = (0..st.done.len())
-                .filter(|&k| st.done[k] && !keep.contains(&k))
+            let n = st.done.len();
+            let keep =
+                |k: usize| (rb.saturating_sub(2)..=rb + AHEAD).contains(&k) || k == 0 || k + 2 >= n;
+            let Some(victim) = (0..n)
+                .filter(|&k| st.done[k] && !keep(k))
                 .min_by_key(|&k| st.touched[k])
             else {
                 break;
@@ -2621,7 +2637,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Over the cap, a claim evicts this file's blocks away from the reader.
+    /// Over the cap, a claim evicts this file's blocks away from the reader, keeping the head.
     #[tokio::test(flavor = "multi_thread")]
     async fn capacity_evicts_blocks_away_from_reader() {
         let u = upstream((40 * BLOCK) as usize).await;
@@ -2640,12 +2656,10 @@ mod tests {
         assert!(until(|| done().len() == AHEAD + 1, 5).await, "{:?}", done());
         let at = 30 * BLOCK;
         let _ = get(&url, Some(&format!("bytes={at}-{}", at + 9)), false).await;
-        assert!(
-            until(|| done() == (30..40).collect::<Vec<_>>(), 10).await,
-            "{:?}",
-            done()
-        );
-        assert_eq!(s.total.load(Ordering::Relaxed), 10 * BLOCK);
+        // The rest goes, but not the first block (opening needs it; the last two are in the reader's window here)
+        let want: Vec<_> = [0].into_iter().chain(30..40).collect();
+        assert!(until(|| done() == want, 10).await, "{:?}", done());
+        assert_eq!(s.total.load(Ordering::Relaxed), 11 * BLOCK);
         drop(f);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3056,6 +3070,62 @@ mod tests {
         f.bump();
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(reqs(&u, "/pf-slow").len(), 2, "{:?}", reqs(&u, "/pf-slow"));
+        drop(f);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// At the cap the prefetch's tail does not evict its own blocks (and get fetched again until [`OPEN_LIMIT`]).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetch_at_cap_keeps_head_and_tail() {
+        let u = upstream((40 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-cap");
+        let s = Stream::start(&dir, true).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await; // startup computes the cap from the disk; let it finish first
+        // Under the head and tail: each of their blocks past the first goes over it
+        s.cap.store(BLOCK, Ordering::Relaxed);
+        let _ = s.video("srv_50_a", &format!("{}/f", u.base), &auth(&u));
+        s.prefetch("srv_50_a");
+        let f = lock(&s.files).get("srv_50_a").unwrap().clone();
+        let done = || -> Vec<usize> {
+            let st = f.st();
+            (0..st.done.len()).filter(|&b| st.done[b]).collect()
+        };
+        assert!(until(|| done() == [0, 38, 39], 5).await, "{:?}", done());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(done(), [0, 38, 39]);
+        assert_eq!(reqs(&u, "/f").len(), 2, "{:?}", reqs(&u, "/f"));
+        drop(f);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Thumbnail previews keep their slots: a prefetch waits for a free one instead of cancelling them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetch_leaves_thumbnails_alone() {
+        let u = upstream((10 * BLOCK) as usize).await;
+        let dir = tmp("prefetch-thumbs");
+        let s = Stream::start(&dir, true).unwrap();
+        // About 1.3 MB/s: a block takes 3 s
+        let url = s.video("srv_51_a", &format!("{}/pf-slow", u.base), &auth(&u));
+        for b in [3, 5] {
+            let url = url.clone();
+            let at = b * BLOCK;
+            tokio::spawn(
+                async move { get(&url, Some(&format!("bytes={at}-{}", at + 9)), true).await },
+            );
+        }
+        let f = lock(&s.files).get("srv_51_a").unwrap().clone();
+        assert!(until(|| f.st().previews.len() == 2, 5).await);
+        s.prefetch("srv_51_a");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut held: Vec<_> = f.st().previews.iter().map(|p| *p.blocks.start()).collect();
+        held.sort_unstable();
+        assert_eq!(held, [3, 5]);
+        // Once the thumbnails are in, the prefetch takes its turn
+        assert!(
+            until(|| [0, 8, 9].iter().all(|&b| f.st().done[b]), 15).await,
+            "{:?}",
+            f.st().done
+        );
         drop(f);
         let _ = std::fs::remove_dir_all(dir);
     }

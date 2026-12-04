@@ -31,6 +31,11 @@ const TICKS_PER_SEC: f64 = 10_000_000.0;
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 /// How often the upstream download speed goes to the OSC top bar ([`SPEED_MSG`]).
 const SPEED_EVERY: Duration = Duration::from_secs(1);
+/// How long an OSD note stays: long enough to read a line of error text.
+const OSD_MS: u32 = 5000;
+/// A failed preload is tried again after this long: PlaybackInfo is a POST, which `status::send` does not retry on a
+/// 5xx or a timeout, and an episode missing from mpv's playlist ends playback (`--idle=once`) at the end of this one.
+const PRELOAD_RETRY: Duration = Duration::from_secs(30);
 /// Sent by mpv's previous / next buttons and keys (see mpv/input.conf, mpv/script-opts/modernz.conf).
 const NEXT_MSG: &str = "embymini-next";
 const PREV_MSG: &str = "embymini-prev";
@@ -163,7 +168,8 @@ pub enum Event {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Track {
-    /// The server gave none: mpv picks by slang / alang.
+    /// Left to mpv (slang / alang): the server gave none, or its index maps to no track mpv will have (external
+    /// audio, an unknown Index).
     Auto,
     Off,
     /// mpv's track id (1-based).
@@ -199,6 +205,14 @@ fn mpv_track(streams: &[MediaStream], kind: &str, default: Option<i32>) -> Track
         .iter()
         .position(|&i| i == want)
         .map_or(Track::Auto, |p| Track::Id(internal.len() + p + 1))
+}
+
+/// The mpv track in a `current-tracks/*` announcement (`Auto` when it has no id).
+fn track_id(v: &Value) -> Track {
+    v["id"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(Track::Auto, Track::Id)
 }
 
 /// The track title mpv shows: the title passed to `sub-add` for external subtitles, the container's name otherwise.
@@ -258,8 +272,8 @@ fn lang_key(s: &str) -> String {
     .to_owned()
 }
 
-/// The new episode's track most like the preference: same language required, then title, then embedded /
-/// external. None when nothing matches (the server default applies).
+/// The new episode's track most like the preference: same language required, then title, then the very same
+/// language code, then embedded / external. None when nothing matches (the server default applies).
 fn match_pref(streams: &[MediaStream], kind: &str, pref: &Pref) -> Option<Track> {
     let Pref::Pick {
         lang,
@@ -314,6 +328,11 @@ fn fail_reason(status: Option<u16>, mpv_error: &str) -> String {
         Some(s) if !(200..300).contains(&s) => format!("拉流返回 HTTP {s}"),
         _ => format!("mpv 无法打开（{mpv_error}）"),
     }
+}
+
+/// Upstream KB/s over a stall; `secs` floored at 1 ms so a stall that ends at once does not divide by zero.
+fn kbps(bytes: u64, secs: f64) -> f64 {
+    bytes as f64 / secs.max(0.001) / 1024.0
 }
 
 /// `loadfile` options. The title uses mpv's `%bytes%` form, so commas and equals signs in it stay intact.
@@ -417,8 +436,9 @@ struct Entry {
     ready: Option<Ready>,
     /// Already loadfile'd into mpv's playlist.
     loaded: bool,
-    /// Preparing it failed (not retried on every progress update; switching to it by hand retries).
-    failed: bool,
+    /// When preparing it last failed: retried after [`PRELOAD_RETRY`], not on every progress update; switching to
+    /// it by hand retries at once.
+    failed: Option<Instant>,
     entry_id: Option<i64>,
     started: bool,
     stopped: bool,
@@ -433,7 +453,7 @@ impl Entry {
             start: 0.0,
             ready: None,
             loaded: false,
-            failed: false,
+            failed: None,
             entry_id: None,
             started: false,
             stopped: false,
@@ -832,6 +852,10 @@ struct State {
     applied: Option<usize>,
     pref_audio: Option<Pref>,
     pref_sub: Option<Pref>,
+    /// This episode's track per kind when the preference found no match and the server default applied: mpv
+    /// settling on it is not the user's choice and must not replace the preference (see [`State::user_pick`]).
+    fell_back_audio: Option<Track>,
+    fell_back_sub: Option<Track>,
     rid: u64,
     /// loadfile request_id → queue index, matched to the reply's playlist_entry_id.
     pending: HashMap<u64, usize>,
@@ -898,6 +922,8 @@ impl State {
             applied: None,
             pref_audio: None,
             pref_sub: None,
+            fell_back_audio: None,
+            fell_back_sub: None,
             rid: 0,
             pending: HashMap::new(),
             reports,
@@ -967,7 +993,7 @@ impl State {
     }
 
     async fn osd(&mut self, text: &str) {
-        self.send(json!(["show-text", text, 5000])).await;
+        self.send(json!(["show-text", text, OSD_MS])).await;
     }
 
     fn index_of(&self, entry_id: Option<i64>) -> Option<usize> {
@@ -1016,6 +1042,17 @@ impl State {
         self.queue[i].preparing = false;
         let id = self.queue[i].item.id.clone();
         match (after, r) {
+            // The user asked for this very episode while its preload was on the way: switch now rather than wait
+            // for the switch's own fetch (its result is then dropped, `want` being cleared)
+            (After::Append, Ok(r)) if self.want == Some(i) => {
+                self.want = None;
+                self.queue[i].ready = Some(r);
+                self.play_now(i).await;
+            }
+            // The switch's own fetch decides; no "next episode failed" note while the user waits for it
+            (After::Append, Err(err)) if self.want == Some(i) => {
+                log::warn!("下一集 {id} 预加载失败，等切集的请求：{err}");
+            }
             (After::Append, Ok(r)) => {
                 // A switch replaces the whole playlist: appending after the user left the previous episode would land
                 // it in the wrong place
@@ -1024,6 +1061,7 @@ impl State {
                     return;
                 }
                 self.queue[i].ready = Some(r);
+                self.queue[i].failed = None; // a later failure notes again
                 self.load(i, "append-play").await;
                 self.sync_next_ready().await;
                 self.keep_cache();
@@ -1038,8 +1076,10 @@ impl State {
             }
             (After::Append, Err(err)) => {
                 log::warn!("下一集 {id} 准备失败：{err}");
-                self.queue[i].failed = true; // no retry on every progress update; a manual switch tries again
-                self.osd(&format!("下一集加载失败：{err}")).await;
+                // Shown once; the retries after PRELOAD_RETRY stay quiet
+                if self.queue[i].failed.replace(Instant::now()).is_none() {
+                    self.osd(&format!("下一集加载失败：{err}")).await;
+                }
             }
             (After::Play, _) if self.want != Some(i) => {
                 log::info!("{id} 准备好时用户已改选别的集，忽略");
@@ -1074,7 +1114,7 @@ impl State {
                 (self.seeking, self.restarted) = (false, true);
             }
             Some(ev @ ("start-file" | "file-loaded" | "end-file")) => {
-                self.on_file_event(ev, &v).await
+                self.on_file_event(ev, &v).await;
             }
             Some(_) => {}
         }
@@ -1111,30 +1151,7 @@ impl State {
             v["reason"].as_str().unwrap_or_default()
         );
         match (ev, entry) {
-            ("start-file", Some(i)) => {
-                // mpv may play the same entry again (playlist loop): a new playback, or every report is skipped
-                (self.queue[i].started, self.queue[i].stopped) = (false, false);
-                // Before moving on: the note reads the episode being left (its upstream bytes, its relay request).
-                self.end_stall("换集");
-                self.cur = Some(i);
-                (self.restarted, self.seeking) = (false, false);
-                self.loading = Some(Instant::now());
-                self.applied = None;
-                let labels: Vec<String> =
-                    self.queue.iter().map(|e| episode_label(&e.item)).collect();
-                self.send(json!([
-                    "script-message-to",
-                    "embymini",
-                    "episodes",
-                    json!(labels).to_string(),
-                    i.to_string()
-                ]))
-                .await;
-                self.pos = self.queue[i].start;
-                self.dur = 0.0;
-                self.sync_next_ready().await;
-                self.keep_cache();
-            }
+            ("start-file", Some(i)) => self.on_start_file(i).await,
             ("file-loaded", _) => {
                 let Some(i) = self.cur else { return };
                 // Only a loaded file counts as started; one that never loaded reports neither Playing nor Stopped
@@ -1161,6 +1178,35 @@ impl State {
         }
     }
 
+    /// mpv began loading entry i: a new playback of it, even of the same entry again.
+    async fn on_start_file(&mut self, i: usize) {
+        // mpv may play the same entry again (playlist loop): a new playback, or every report is skipped
+        (self.queue[i].started, self.queue[i].stopped) = (false, false);
+        // Before moving on: the note reads the episode being left (its upstream bytes, its relay request).
+        self.end_stall("换集");
+        self.cur = Some(i);
+        (self.restarted, self.seeking) = (false, false);
+        self.loading = Some(Instant::now());
+        self.applied = None;
+        let labels: Vec<String> = self.queue.iter().map(|e| episode_label(&e.item)).collect();
+        self.send(json!([
+            "script-message-to",
+            "embymini",
+            "episodes",
+            json!(labels).to_string(),
+            i.to_string()
+        ]))
+        .await;
+        self.pos = self.queue[i].start;
+        self.dur = 0.0;
+        // A new playback tries the next episode afresh: an old failure would hold back the retry and silence the note
+        if let Some(n) = self.queue.get_mut(i + 1) {
+            n.failed = None;
+        }
+        self.sync_next_ready().await;
+        self.keep_cache();
+    }
+
     /// `script-message` from our scripts (episode switching, the danmaku panel).
     async fn on_client_message(&mut self, args: &Value) {
         match args[0].as_str().unwrap_or_default() {
@@ -1182,31 +1228,26 @@ impl State {
             (Some("time-pos"), d) => {
                 if let Some(p) = d.as_f64() {
                     self.pos = p;
-                    if let Some(i) = self.cur {
-                        let next = i + 1;
-                        let due = self.dur > 0.0 && p / self.dur * 100.0 >= self.preload;
-                        if due
-                            && self
-                                .queue
-                                .get(next)
-                                .is_some_and(|e| !e.loaded && !e.failed && !e.preparing)
-                        {
-                            self.prepare_later(next, After::Append);
-                        }
-                    }
+                    self.maybe_preload();
                 }
             }
             (Some("duration"), d) => self.dur = d.as_f64().unwrap_or(0.0),
             (Some("volume"), d) => self.volume = d.as_f64().or(self.volume),
             // Only changes after the tracks are set; the null while switching doesn't count (subs off shows as sid=no)
             (Some("current-tracks/audio"), d) if self.tracking() && d.is_object() => {
-                self.pref_audio = Some(Pref::from_track(d));
+                if self.user_pick(false, track_id(d)) {
+                    self.pref_audio = Some(Pref::from_track(d));
+                }
             }
             (Some("current-tracks/sub"), d) if self.tracking() && d.is_object() => {
-                self.pref_sub = Some(Pref::from_track(d));
+                if self.user_pick(true, track_id(d)) {
+                    self.pref_sub = Some(Pref::from_track(d));
+                }
             }
             (Some("sid"), d) if self.tracking() && (d.as_bool() == Some(false) || d == "no") => {
-                self.pref_sub = Some(Pref::Off);
+                if self.user_pick(true, Track::Off) {
+                    self.pref_sub = Some(Pref::Off);
+                }
             }
             (Some("pause"), d) => {
                 if let Some(p) = d.as_bool().filter(|p| *p != self.paused) {
@@ -1223,6 +1264,22 @@ impl State {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Prepares the next episode once playback passes the preload point, unless it is already in mpv's playlist, being
+    /// fetched, failed less than [`PRELOAD_RETRY`] ago, or a switch is pending (the preload would be dropped and
+    /// fetched again on every progress update).
+    fn maybe_preload(&mut self) {
+        let Some(next) = self.cur.map(|i| i + 1) else {
+            return;
+        };
+        let due = self.dur > 0.0 && self.pos / self.dur * 100.0 >= self.preload;
+        let idle = self.queue.get(next).is_some_and(|e| {
+            !e.loaded && !e.preparing && e.failed.is_none_or(|t| t.elapsed() >= PRELOAD_RETRY)
+        });
+        if due && idle && self.want.is_none() {
+            self.prepare_later(next, After::Append);
         }
     }
 
@@ -1251,18 +1308,19 @@ impl State {
         }
     }
 
+    /// Ends the open stall: its log line, and the same numbers to the relay (`gave_up`: left before it recovered,
+    /// and how).
     fn stall_note(&mut self, gave_up: Option<&str>) -> Option<String> {
         let s = self.stall.take()?;
-        let secs = s.since.elapsed().as_secs_f64();
+        let took = s.since.elapsed();
+        let secs = took.as_secs_f64();
         let cause = if s.seek {
             "拖动后加载"
         } else {
             "缓冲耗尽"
         };
         let mut note = format!("播放卡顿 {secs:.1} 秒（{cause}），位置 {:.0} 秒", self.pos);
-        let rate = self
-            .cur_up()
-            .map(|up| up.saturating_sub(s.up) as f64 / secs.max(0.001) / 1024.0);
+        let rate = self.cur_up().map(|up| kbps(up.saturating_sub(s.up), secs));
         if let Some(rate) = rate {
             let _ = write!(note, "，期间这一集上游 {rate:.0} KB/s");
         }
@@ -1271,7 +1329,7 @@ impl State {
                 name,
                 &crate::report::Stall {
                     item,
-                    ms: (secs * 1000.0) as u64,
+                    ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
                     pos: self.pos as u64,
                     seek: s.seek,
                     kbps: rate.map(|r| r as u64),
@@ -1314,16 +1372,37 @@ impl State {
 
     /// The current file's upstream bytes through the cache proxy (None without the proxy).
     fn cur_up(&self) -> Option<u64> {
-        let s = self.stream.as_ref()?;
-        let r = self.queue.get(self.cur?)?.ready.as_ref()?;
-        Some(s.file_up_bytes(&r.name))
+        self.cur_file().map(|(s, name, _)| s.file_up_bytes(name))
     }
 
     /// The relay request of the current file's latest open or failure (None without the proxy or a relay).
     fn cur_relay(&self) -> Option<crate::status::Relayed> {
-        let s = self.stream.as_ref()?;
-        let r = self.queue.get(self.cur?)?.ready.as_ref()?;
-        s.file_relay(&r.name)
+        self.cur_file().and_then(|(s, name, _)| s.file_relay(name))
+    }
+
+    /// Whether a track announcement this episode is the user's choice. Not while the episode fell back to the server
+    /// default: mpv's own pick before the first frame (mpv 0.40 announces it right after file-loaded) and the track we
+    /// set, whenever it lands (a slow `sub-add` delays it), are the fallback settling in; a fallback left to mpv
+    /// (`Auto`) holds the track mpv announces before the first frame. Anything else is the user's and ends the hold.
+    fn user_pick(&mut self, sub: bool, t: Track) -> bool {
+        let restarted = self.restarted;
+        let held = if sub {
+            &mut self.fell_back_sub
+        } else {
+            &mut self.fell_back_audio
+        };
+        match *held {
+            None => true,
+            Some(Track::Auto) if !restarted => {
+                *held = Some(t);
+                false
+            }
+            Some(f) if !restarted || f == t => false,
+            Some(_) => {
+                *held = None;
+                true
+            }
+        }
     }
 
     fn tracking(&self) -> bool {
@@ -1375,7 +1454,7 @@ impl State {
             e.loaded = false;
         }
         let e = &mut self.queue[i];
-        (e.start, e.failed, e.started, e.stopped) = (0.0, false, false, false);
+        (e.start, e.failed, e.started, e.stopped) = (0.0, None, false, false);
         self.load(i, "replace").await;
     }
 
@@ -1385,13 +1464,16 @@ impl State {
         let Some(r) = &self.queue[i].ready else {
             return;
         };
-        let pick = |pref: &Option<Pref>, kind, default| {
-            pref.as_ref()
-                .and_then(|p| match_pref(&r.streams, kind, p))
-                .unwrap_or(default)
+        // (track, Some(track) when a preference found no match: see fell_back_*)
+        let pick = |pref: &Option<Pref>, kind, default| match pref
+            .as_ref()
+            .map(|p| match_pref(&r.streams, kind, p))
+        {
+            Some(None) => (default, Some(default)),
+            m => (m.flatten().unwrap_or(default), None),
         };
-        let aid = pick(&self.pref_audio, "Audio", r.aid);
-        let sid = pick(&self.pref_sub, "Subtitle", r.sid);
+        let (aid, fell_back_audio) = pick(&self.pref_audio, "Audio", r.aid);
+        let (sid, fell_back_sub) = pick(&self.pref_sub, "Subtitle", r.sid);
         let auth = self.emby.stream_auth();
         let cmds: Vec<Value> = r
             .subs
@@ -1417,6 +1499,7 @@ impl State {
             self.send(c).await;
         }
         self.applied = Some(i);
+        (self.fell_back_audio, self.fell_back_sub) = (fell_back_audio, fell_back_sub);
     }
 
     /// Load failed: reports Stopped if it had started, and tells the UI why. The upstream status comes from the cache
@@ -2337,7 +2420,7 @@ mod tests {
         st.cur = Some(0);
         st.on_prepared(1, After::Append, Err(Error::Other("502".into())))
             .await;
-        assert!(st.queue[1].failed && !st.queue[1].loaded);
+        assert!(st.queue[1].failed.is_some() && !st.queue[1].loaded);
         assert!(loadfiles(st, mpv).await.is_empty());
 
         // Already in the playlist, or a switch is pending: not appended
@@ -2865,26 +2948,148 @@ mod tests {
     }
 
     /// Preload: the next episode is prepared once playback passes the preload point (80% here), not before, not
-    /// without a duration, not when it is already in the playlist or failed before.
+    /// without a duration, not when it is already in the playlist, being fetched, failed within PRELOAD_RETRY, or a
+    /// switch is pending.
     #[tokio::test]
     async fn progress_triggers_preload() {
+        let long_ago = Instant::now().checked_sub(PRELOAD_RETRY).unwrap();
         for (dur, pos, setup, want) in [
             (100.0, 79.0, "", false),
             (100.0, 80.0, "", true),
             (0.0, 50.0, "", false),
             (100.0, 90.0, "loaded", false),
             (100.0, 90.0, "failed", false),
+            (100.0, 90.0, "failed long ago", true),
+            (100.0, 90.0, "switching", false),
         ] {
-            let (mut st, _mpv, _ev) = offline_state(2);
+            let (mut st, _mpv, _ev) = offline_state(3);
             st.cur = Some(0);
             st.queue[1].loaded = setup == "loaded";
-            st.queue[1].failed = setup == "failed";
+            st.queue[1].failed = match setup {
+                "failed" => Some(Instant::now()),
+                "failed long ago" => Some(long_ago),
+                _ => None,
+            };
+            st.want = (setup == "switching").then_some(2);
             st.on_message(prop("duration", json!(dur))).await;
             st.on_message(prop("time-pos", json!(pos))).await;
             assert_eq!(st.pos, pos);
             assert_eq!(st.queue[1].preparing, want, "{dur} {pos} {setup}");
             assert!(!st.queue[0].preparing);
         }
+    }
+
+    /// A switch pending holds back the preload: its result would be dropped and fetched again on every progress
+    /// update. A preload arriving for the very episode the user is waiting for switches at once, the switch's own
+    /// result is then dropped; one that fails meanwhile shows no "next episode failed" note.
+    #[tokio::test]
+    async fn pending_switch_and_preload_share_the_fetch() {
+        let next = json!({ "event": "client-message", "args": [NEXT_MSG] });
+        // Waiting for episode 2 (the episode menu): passing the preload point does not fetch episode 1
+        let (mut st, _mpv, _ev) = offline_state(3);
+        st.cur = Some(0);
+        st.want = Some(2);
+        st.on_message(prop("duration", json!(100.0))).await;
+        st.on_message(prop("time-pos", json!(90.0))).await;
+        assert!(!st.queue[1].preparing);
+
+        // Next pressed while episode 1's preload is on the way
+        let (mut st, mpv, _ev) = offline_state(3);
+        st.cur = Some(0);
+        st.on_message(prop("duration", json!(100.0))).await;
+        st.on_message(prop("time-pos", json!(90.0))).await;
+        assert!(st.queue[1].preparing);
+        st.on_message(next.clone()).await;
+        assert_eq!(st.want, Some(1));
+        st.on_prepared(1, After::Append, Ok(ready_for("e1"))).await;
+        assert_eq!(st.want, None);
+        st.on_message(prop("time-pos", json!(91.0))).await;
+        assert!(!st.queue[1].preparing, "fetched again");
+        let mut late = ready_for("e1");
+        late.url = "https://h.example/late".into();
+        st.on_prepared(1, After::Play, Ok(late)).await;
+        assert_eq!(
+            loadfiles(st, mpv).await,
+            [("https://h.example/e1".into(), "replace".into())]
+        );
+
+        // The preload fails while the switch is pending: the switch's own fetch decides, quietly
+        let (mut st, mpv, _ev) = offline_state(3);
+        st.cur = Some(0);
+        st.on_message(next).await;
+        st.on_prepared(1, After::Append, Err(Error::Other("502".into())))
+            .await;
+        assert_eq!((st.want, st.queue[1].failed), (Some(1), None));
+        st.on_prepared(1, After::Play, Ok(ready_for("e1"))).await;
+        let notes: Vec<Value> = commands(st, mpv)
+            .await
+            .into_iter()
+            .filter(|c| c[0] == "show-text" || c[0] == "loadfile")
+            .map(|c| c[1].clone())
+            .collect();
+        assert_eq!(notes, [json!("正在打开："), json!("https://h.example/e1")]);
+    }
+
+    /// A failed preload is retried once PRELOAD_RETRY has passed (else a single 5xx ends playback at the end of this
+    /// episode), with the OSD note only the first time; the retry that works appends as usual.
+    #[tokio::test]
+    async fn failed_preload_is_retried_later() {
+        let (mut st, mpv, mut ev) = offline_state(2);
+        st.cur = Some(0);
+        st.on_message(prop("duration", json!(100.0))).await;
+        for _ in 0..2 {
+            st.on_message(prop("time-pos", json!(90.0))).await;
+            assert!(st.queue[1].preparing);
+            st.on_prepared(1, After::Append, Err(Error::Other("502".into())))
+                .await;
+            st.on_message(prop("time-pos", json!(91.0))).await;
+            assert!(!st.queue[1].preparing, "retried at once");
+            // As if PRELOAD_RETRY had passed (just short of it is checked by progress_triggers_preload)
+            let t = st.queue[1].failed.unwrap();
+            st.queue[1].failed = t.checked_sub(PRELOAD_RETRY);
+        }
+        st.on_message(prop("time-pos", json!(92.0))).await;
+        assert!(st.queue[1].preparing);
+        st.on_prepared(1, After::Append, Ok(ready_for("e1"))).await;
+        assert!(matches!(ev.try_recv(), Ok(Event::Preloaded { .. })));
+        assert_eq!(st.queue[1].failed, None, "a later failure is noted again");
+        let got: Vec<Value> = commands(st, mpv)
+            .await
+            .into_iter()
+            .filter(|c| c[0] == "show-text" || c[0] == "loadfile")
+            .map(|c| c[1].clone())
+            .collect();
+        assert_eq!(
+            got,
+            [json!("下一集加载失败：502"), json!("https://h.example/e1")]
+        );
+    }
+
+    /// Coming back to an episode is a new playback: its next episode's earlier preload failure no longer holds back the
+    /// retry or the OSD note (else a second failure ends playback with no warning).
+    #[tokio::test]
+    async fn replay_forgets_the_next_preload_failure() {
+        let (mut st, mpv, _ev) = offline_state(3);
+        for (k, e) in st.queue.iter_mut().enumerate() {
+            e.entry_id = Some(7 + k as i64);
+        }
+        st.queue[0].ready = Some(ready_for("e0"));
+        let start = json!({ "event": "start-file", "playlist_entry_id": 7 });
+        for _ in 0..2 {
+            st.on_message(start.clone()).await;
+            st.on_message(prop("duration", json!(100.0))).await;
+            st.on_message(prop("time-pos", json!(90.0))).await;
+            assert!(st.queue[1].preparing, "fetched at once");
+            st.on_prepared(1, After::Append, Err(Error::Other("502".into())))
+                .await;
+        }
+        let notes: Vec<Value> = commands(st, mpv)
+            .await
+            .into_iter()
+            .filter(|c| c[0] == "show-text")
+            .map(|c| c[1].clone())
+            .collect();
+        assert_eq!(notes, vec![json!("下一集加载失败：502"); 2]);
     }
 
     /// A wait for the cache counts only after playback began (not the startup load, including a resume seek);
@@ -2900,8 +3105,14 @@ mod tests {
         assert!(st.stall.is_none(), "startup is not a stall");
         st.on_message(json!({ "event": "playback-restart" })).await;
         assert_eq!(st.on_stall(false), None, "no stall to end");
-        st.on_stall(true);
-        let t0 = st.stall.as_ref().unwrap().since;
+        st.on_message(prop("paused-for-cache", json!(false))).await;
+        assert!(st.stall.is_none());
+        st.on_message(prop("paused-for-cache", json!(true))).await;
+        let t0 = st
+            .stall
+            .as_ref()
+            .expect("mpv's paused-for-cache starts it")
+            .since;
         st.on_stall(true);
         assert_eq!(st.stall.as_ref().unwrap().since, t0);
         let note = st.on_stall(false).unwrap();
@@ -2924,6 +3135,68 @@ mod tests {
         st.on_stall(true);
         st.end_stall("换集");
         assert!(st.stall.is_none());
+    }
+
+    /// With the cache proxy the stall line carries the current file's upstream rate (none fetched here: 0 KB/s).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stall_note_reads_the_current_file() {
+        let dir = std::env::temp_dir().join(format!("embymini-stall-{}", std::process::id()));
+        let (mut st, _mpv, _ev) = offline_state(1);
+        st.stream = Stream::start(&dir, false);
+        st.queue[0].ready = Some(ready_for("e0"));
+        (st.cur, st.applied, st.restarted) = (Some(0), Some(0), true);
+        st.on_stall(true);
+        let note = st.on_stall(false).unwrap();
+        assert!(note.ends_with("，期间这一集上游 0 KB/s"), "{note}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// KB/s over a stall: bytes over seconds, an instant stall counted as 1 ms.
+    #[test]
+    fn stall_rates() {
+        assert!((kbps(3 * 1024 * 2, 2.0) - 3.0).abs() < 1e-9);
+        assert!((kbps(1024, 0.0) - 1000.0).abs() < 1e-9);
+        assert!(kbps(0, 5.0).abs() < 1e-9);
+    }
+
+    /// Time to first frame: counted from start-file to the file's first playback-restart, once (a later seek's restart
+    /// does not count again); a replay or the next entry counts afresh; an end-file before the first frame, or a
+    /// start-file that is not one of ours, drops it.
+    #[tokio::test]
+    async fn first_frame_timed_once_per_load() {
+        let (mut st, _mpv, _ev) = offline_state(2);
+        for (k, e) in st.queue.iter_mut().enumerate() {
+            e.ready = Some(ready_for(&format!("e{k}")));
+            e.entry_id = Some(7 + k as i64);
+        }
+        let start = |id: i64| json!({ "event": "start-file", "playlist_entry_id": id });
+        let restart = json!({ "event": "playback-restart" });
+        st.on_message(start(7)).await;
+        let t0 = st.loading.expect("timed from start-file");
+        st.on_message(json!({ "event": "file-loaded" })).await;
+        assert_eq!(st.loading, Some(t0), "file-loaded is not the first frame");
+        st.on_message(restart.clone()).await;
+        assert_eq!((st.loading, st.restarted), (None, true));
+        st.on_message(json!({ "event": "seek" })).await;
+        st.on_message(restart.clone()).await;
+        assert_eq!(st.loading, None);
+        // The same entry again, then the next one: each timed afresh
+        for id in [7, 8] {
+            st.on_message(
+                json!({ "event": "end-file", "playlist_entry_id": id - 1, "reason": "eof" }),
+            )
+            .await;
+            st.on_message(start(id)).await;
+            assert!(st.loading.is_some_and(|t| t >= t0), "{id}");
+            assert!(!st.restarted);
+        }
+        // Ended before its first frame, or something not ours started: nothing to report
+        st.on_message(json!({ "event": "end-file", "playlist_entry_id": 8, "reason": "error" }))
+            .await;
+        assert_eq!(st.loading, None);
+        st.on_message(start(8)).await;
+        st.on_message(start(99)).await;
+        assert_eq!(st.loading, None);
     }
 
     /// Playing / Progress (pause, resume) / Stopped go to the report task with the position; nothing before the
@@ -3033,6 +3306,138 @@ mod tests {
                 json!(["set_property", "sid", 2]),
             ]
         );
+    }
+
+    /// An episode without the preferred language falls back to the server default, and mpv announcing that track
+    /// (its own pick before the first frame, the one we set whenever it lands) keeps the preference: the episode
+    /// after it has the language again and gets it. A track the user picks in the fallback episode does count.
+    #[tokio::test]
+    async fn fallback_tracks_keep_the_preference() {
+        let audio = |index, lang: &str| MediaStream {
+            index,
+            kind: "Audio".into(),
+            language: Some(lang.into()),
+            title: Some(lang.into()),
+            ..Default::default()
+        };
+        let said = |id: u64, lang: &str| {
+            prop(
+                "current-tracks/audio",
+                json!({ "id": id, "lang": lang, "title": lang }),
+            )
+        };
+        // (episodes' audio, default of the middle one, middle episode's announcements before / after the first frame)
+        let cases = [
+            (
+                vec![audio(1, "eng"), audio(2, "jpn")],
+                Track::Auto,
+                vec![said(1, "eng")],
+                vec![],
+                2,
+            ),
+            // Left to mpv (Auto): the track it announced before the first frame is held, so hearing it again later
+            // (a resume seek, a slow open) is still not the user's
+            (
+                vec![audio(1, "eng"), audio(2, "jpn")],
+                Track::Auto,
+                vec![said(1, "eng")],
+                vec![said(1, "eng")],
+                2,
+            ),
+            // ...while one the user picks after the first frame counts
+            (
+                vec![audio(1, "eng"), audio(2, "jpn"), audio(3, "fre")],
+                Track::Auto,
+                vec![said(1, "eng")],
+                vec![said(2, "fre")],
+                3,
+            ),
+            (
+                vec![audio(1, "eng"), audio(2, "jpn"), audio(3, "fre")],
+                Track::Auto,
+                vec![],
+                vec![said(2, "fre")],
+                3,
+            ),
+            (
+                vec![audio(1, "eng"), audio(2, "jpn")],
+                Track::Id(1),
+                vec![said(2, "jpn")],
+                vec![said(1, "eng")],
+                2,
+            ),
+            (
+                vec![audio(1, "eng"), audio(2, "jpn"), audio(3, "fre")],
+                Track::Id(1),
+                vec![said(1, "eng")],
+                vec![said(1, "eng"), said(2, "fre")],
+                3,
+            ),
+            // ...and back to the fallback track: the user's choice now
+            (
+                vec![audio(1, "eng"), audio(2, "jpn"), audio(3, "fre")],
+                Track::Id(1),
+                vec![said(1, "eng")],
+                vec![said(2, "fre"), said(1, "eng")],
+                1,
+            ),
+        ];
+        for (streams, middle_default, before, after, last_aid) in cases {
+            let (mut st, mpv, _ev) = offline_state(3);
+            for (k, e) in st.queue.iter_mut().enumerate() {
+                let mut r = ready_for(&format!("e{k}"));
+                r.streams = streams.clone();
+                e.ready = Some(r);
+                e.entry_id = Some(7 + k as i64);
+            }
+            // The middle episode has no Japanese: only English, plus French in the last case
+            let middle = &mut st.queue[1].ready.as_mut().unwrap();
+            middle
+                .streams
+                .retain(|s| s.language.as_deref() != Some("jpn"));
+            for s in &mut middle.streams {
+                if s.index == 3 {
+                    s.index = 2;
+                }
+            }
+            middle.aid = middle_default;
+            let restart = json!({ "event": "playback-restart" });
+            for (k, (pre, post)) in [
+                (vec![said(1, "eng")], vec![said(2, "jpn")]),
+                (before, after),
+                (vec![], vec![]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = 7 + k as i64;
+                st.on_message(json!({ "event": "start-file", "playlist_entry_id": id }))
+                    .await;
+                st.on_message(json!({ "event": "file-loaded" })).await;
+                for v in pre {
+                    st.on_message(v).await;
+                }
+                st.on_message(restart.clone()).await;
+                for v in post {
+                    st.on_message(v).await;
+                }
+                st.on_message(
+                    json!({ "event": "end-file", "playlist_entry_id": id, "reason": "eof" }),
+                )
+                .await;
+            }
+            let set: Vec<Value> = commands(st, mpv)
+                .await
+                .into_iter()
+                .filter(|c| c[0] == "set_property")
+                .collect();
+            let mut want = Vec::new();
+            if let Track::Id(n) = middle_default {
+                want.push(json!(["set_property", "aid", n]));
+            }
+            want.push(json!(["set_property", "aid", last_aid]));
+            assert_eq!(set, want, "{middle_default:?}");
+        }
     }
 
     /// The cache keeps this episode and the next one already in mpv's playlist, nothing else; the upstream speed

@@ -2776,6 +2776,23 @@ mod tests {
             "where the reply came from"
         );
         assert!(relay.takes_reports());
+        // First-frame and stall reports about the file go to that relay
+        s.set_reporting(true);
+        s.report_start("srv_41_a", "123", 2400, 0);
+        let stall = report::Stall {
+            item: "123",
+            ms: 6200,
+            pos: 0,
+            seek: false,
+            kbps: None,
+            seeked: false,
+            paused: false,
+            gave_up: false,
+        };
+        s.report_stall("srv_41_a", &stall);
+        s.report_stall("unknown", &stall);
+        s.flush_reports(Duration::from_secs(5)).await;
+        assert_eq!(reqs(&u, "/__piano/report").len(), 2);
         // A failure names its own request, not the file's earlier one.
         let bad = s.video("srv_42_a", &format!("{}/always502", u.base), &auth(&u));
         let _ = tokio::time::timeout(Duration::from_secs(2), get(&bad, Some("bytes=0-99"), false))
@@ -2902,6 +2919,8 @@ mod tests {
         assert!(until(|| done() == [0, 8, 9], 5).await, "{:?}", done());
         assert!(until(|| !f.st().busy(), 5).await);
         assert_eq!(done(), [0, 8, 9]);
+        // The prefetch loop ends too (it holds the only subscription)
+        assert!(until(|| f.changed.receiver_count() == 0, 3).await);
         assert_eq!(reqs(&u, "/f").len(), 2, "{:?}", reqs(&u, "/f"));
         // Prefetching again finds everything cached
         s.prefetch("srv_19_a");
@@ -2949,7 +2968,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert!(!f.st().busy());
         assert_eq!(reqs(&u, "/pf-slow").len(), 2, "{:?}", reqs(&u, "/pf-slow"));
-        drop(f);
+        // Stopped before the size is known: the first request never sends a body
+        let _ = s.video("srv_45_a", &format!("{}/stall", u.base), &auth(&u));
+        s.prefetch("srv_45_a");
+        let g = lock(&s.files).get("srv_45_a").unwrap().clone();
+        assert!(until(|| reqs(&u, "/stall").len() == 1, 5).await);
+        s.idle(&["srv_45_a".to_owned()]);
+        // Past the 3 s hedge and a retry's hold-off
+        tokio::time::sleep(Duration::from_millis(4000)).await;
+        assert!(!g.st().busy());
+        assert_eq!(reqs(&u, "/stall").len(), 1, "{:?}", reqs(&u, "/stall"));
+        drop((f, g));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3269,6 +3298,17 @@ mod tests {
         assert_eq!(
             all.iter().map(Fail::transient).collect::<Vec<_>>(),
             [false, true, true, true, true]
+        );
+        // Playback reports carry these reasons (ASCII, no local wording)
+        assert_eq!(
+            all.iter().map(Fail::why).collect::<Vec<_>>(),
+            [
+                "HTTP 404",
+                "HTTP 503",
+                "network error",
+                "connect error",
+                "no data in 30 s"
+            ]
         );
         assert!(!f.st().busy());
         let _ = std::fs::remove_dir_all(dir);

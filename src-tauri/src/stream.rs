@@ -2637,7 +2637,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Over the cap, a claim evicts this file's blocks away from the reader, keeping the head.
+    /// Over the cap, a claim evicts this file's blocks away from the reader, keeping the first block and the last two.
     #[tokio::test(flavor = "multi_thread")]
     async fn capacity_evicts_blocks_away_from_reader() {
         let u = upstream((40 * BLOCK) as usize).await;
@@ -2660,6 +2660,15 @@ mod tests {
         let want: Vec<_> = [0].into_iter().chain(30..40).collect();
         assert!(until(|| done() == want, 10).await, "{:?}", done());
         assert_eq!(s.total.load(Ordering::Relaxed), 11 * BLOCK);
+        // Back to the middle: 30..38 go, the last two stay (only the head and tail, not the whole second half)
+        let at = 10 * BLOCK;
+        let _ = get(&url, Some(&format!("bytes={at}-{}", at + 9)), false).await;
+        let want: Vec<_> = [0]
+            .into_iter()
+            .chain(10..=10 + AHEAD)
+            .chain([38, 39])
+            .collect();
+        assert!(until(|| done() == want, 10).await, "{:?}", done());
         drop(f);
         let _ = std::fs::remove_dir_all(dir);
     }
